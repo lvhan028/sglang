@@ -6,8 +6,56 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import INDEX_K_SLOT_BYTES
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+    quantize_fp4_indexer_row,
     quantize_fp4_indexer_tensor,
 )
+
+# quantize_fp4_indexer_tensor batches rows per CTA from this many tokens.
+_FUSED_STORE_MAX_TOKENS = 4096
+
+
+@triton.jit
+def _quantize_store_fp4_index_k_cache_kernel(
+    x,
+    cache,
+    loc,
+    page_size: tl.constexpr,
+    cache_stride: tl.constexpr,
+    dcp_size: tl.constexpr,
+    dcp_rank: tl.constexpr,
+    RNE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token_id = tl.program_id(0)
+    # int64: a strided page offset can exceed int32 range.
+    cache_loc = tl.load(loc + token_id).to(tl.int64)
+    if cache_loc < 0:
+        return
+    if dcp_size > 1:
+        if (cache_loc % dcp_size) != dcp_rank:
+            return
+        cache_loc = cache_loc // dcp_size
+
+    offsets = tl.arange(0, BLOCK)
+    row = x + token_id * (2 * BLOCK)
+    values = tl.load(row + tl.arange(0, 2 * BLOCK)).to(tl.float32)
+    v0 = tl.load(row + offsets * 2).to(tl.float32)
+    v1 = tl.load(row + offsets * 2 + 1).to(tl.float32)
+    k, sf = quantize_fp4_indexer_row(
+        values, v0, v1, BLOCK_N=2 * BLOCK, GROUP_N=32, RNE=RNE
+    )
+
+    page = cache_loc // page_size
+    page_offset = cache_loc - page * page_size
+    tl.store(
+        cache + page * cache_stride + page_offset * BLOCK + offsets,
+        k,
+    )
+    sf_offsets = tl.arange(0, 4)
+    tl.store(
+        cache + page * cache_stride + page_size * BLOCK + page_offset * 4 + sf_offsets,
+        (sf >> (sf_offsets * 8)) & 0xFF,
+    )
 
 
 @triton.jit
@@ -62,10 +110,8 @@ def store_fp4_index_k_cache(
     assert dcp_size >= 1 and 0 <= dcp_rank < dcp_size, (
         f"invalid dcp_size/dcp_rank: {dcp_size}, {dcp_rank}"
     )
-    k_fp4, k_sf = quantize_fp4_indexer_tensor(input.contiguous(), rne=rne)
+    input = input.contiguous()
     n_tokens = input.numel() // input.shape[-1]
-    assert k_fp4.shape == (n_tokens, 64)
-    assert k_sf.shape == (n_tokens,)
     assert cache.shape[1] == page_size * INDEX_K_SLOT_BYTES
     # Pages may be slices of larger per-page entries; the kernel follows stride(0).
     assert cache.stride(1) == 1, f"{cache.stride()=}"
@@ -76,6 +122,22 @@ def store_fp4_index_k_cache(
     if n_tokens == 0:
         return
     cache_stride = cache.stride(0) if cache.shape[0] > 1 else cache.shape[1]
+    if n_tokens < _FUSED_STORE_MAX_TOKENS:
+        _quantize_store_fp4_index_k_cache_kernel[(n_tokens,)](
+            input,
+            cache,
+            loc,
+            page_size,
+            cache_stride,
+            dcp_size,
+            dcp_rank,
+            RNE=rne,
+            BLOCK=64,
+        )
+        return
+    k_fp4, k_sf = quantize_fp4_indexer_tensor(input, rne=rne)
+    assert k_fp4.shape == (n_tokens, 64)
+    assert k_sf.shape == (n_tokens,)
     _store_fp4_index_k_cache_kernel[(n_tokens,)](
         k_fp4.view(torch.uint8),
         k_sf,

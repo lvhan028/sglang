@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Type
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.head_gate import indexer_head_gate
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     fp4_indexer_topk,
     is_fp4_indexer_supported,
@@ -72,6 +73,11 @@ class Fp4Indexer(Indexer):
     def _quantize_query(self, query: torch.Tensor, act_quant):
         return query, None
 
+    def _fused_q_quant(
+        self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
+        return q, indexer_head_gate(weights_raw, self.softmax_scale)
     @torch.compile(dynamic=True)
     def _get_logits_head_gate_fp32(self, x, q_scale):
         weights = self._project_head_gates(x)

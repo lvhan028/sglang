@@ -285,7 +285,7 @@ class TestFp4IndexerLiteTopK(CustomTestCase):
         self.assertEqual(captured["dcp_rank"], 3)
         self.assertTrue(torch.equal(captured["loc"], loc))
 
-    def test_prepare_merged_k_gate_skips_fp4_indexer(self):
+    def test_prepare_merged_k_gate_allows_fp4_indexer_with_fused_q_quant(self):
         from sglang.srt.layers.attention.dsa import dsa_indexer
 
         indexer = _make_stub_fp4_indexer(n_heads=32, head_dim=128)
@@ -302,7 +302,9 @@ class TestFp4IndexerLiteTopK(CustomTestCase):
         with patch.object(dsa_indexer, "_is_cuda", True):
             indexer.prepare_merged_k_gate()
 
-        self.assertIsNone(indexer._wk_gate_weight)
+        # Fp4Indexer overrides _fused_q_quant to keep BF16 Q + indexer_head_gate,
+        # so the merged [wk | weights_proj] path is safe to enable when tiny_gemm supports it.
+        self.assertIsNotNone(indexer._wk_gate_weight)
 
 
 if __name__ == "__main__":

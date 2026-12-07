@@ -58,6 +58,7 @@ def _worker(pool, drafts=()):
 @contextmanager
 def _cpu_staging_environment(*, dcp_size=1, **memory_overrides):
     memory = SimpleNamespace(
+        hicache_io_backend="kernel",
         hicache_mem_layout="page_unified",
         hicache_ratio=2.0,
         hicache_size=0,

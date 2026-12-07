@@ -81,8 +81,10 @@ class DSAIndexerPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         is_dummy: bool = False,
+        io_backend: str = "kernel",
     ):
         buffers = buffer_info.buffers
+        self.io_backend = io_backend
         if buffers:
             buffer_info.validate()
         if len(layer_mapping) != len(buffers) or set(layer_mapping.values()) != set(

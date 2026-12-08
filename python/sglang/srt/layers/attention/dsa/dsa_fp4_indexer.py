@@ -4,20 +4,33 @@ from typing import TYPE_CHECKING, Optional, Tuple, Type
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
+    fp4_indexer_topk,
+    is_fp4_indexer_supported,
+)
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp4_indexer import (
+    FP4_INDEXER_HEAD_DIM,
+)
+from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import store_fp4_index_k_cache
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_tensor,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     _index_k_write_targets,
 )
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
 from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+        DSAIndexerMetadata,
+    )
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -37,8 +50,19 @@ class Fp4Indexer(Indexer):
         super().__init__(*args, **kwargs)
         # The CuTe DSL paged MQA kernel has no FP4 variant.
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
-        # The DSA LiteTopK prefill kernel scores FP8 queries and index K only.
-        self.use_prefill_lite_topk = False
+        # Prefill top-k from the sampled-threshold fp4 indexer
+        # (kernels/ops/attention/dsa/litetopk_prefill): 32 or 64 index heads,
+        # head_dim=128, a supported top-k, and no forced init / local tokens.
+        self.use_prefill_lite_topk = (
+            envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
+            and envs.SGLANG_DSA_FUSE_TOPK.get()
+            and is_fp4_indexer_supported()
+            and self.n_heads in (32, 64)
+            and self.head_dim == FP4_INDEXER_HEAD_DIM
+            and self.index_topk in (512, 1024, 2048)
+            and self.num_init_tokens == 0
+            and self.num_local_tokens == 0
+        )
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         # The fused Q/K kernels write FP8.
@@ -108,6 +132,49 @@ class Fp4Indexer(Indexer):
             ke,
             clean_logits=False,
         )
+
+    def _prefill_lite_topk(
+        self,
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        k_fp8: torch.Tensor,
+        k_scale: torch.Tensor,
+        ks: torch.Tensor,
+        ke: torch.Tensor,
+        metadata: DSAIndexerMetadata,
+        out: torch.Tensor,
+    ) -> None:
+        if q_fp8.shape[0] == 0 or k_fp8.shape[0] == 0:
+            return
+        q_fp4, q_sf = self._quantize_fp4(q_fp8)
+        k_fp4 = k_fp8.view(torch.int8).contiguous()
+        k_sf = k_scale.view(torch.int32).contiguous()
+        # The FP4 TMA scale tensor map requires a multiple of 4 keys.
+        # Tail padding sits past every row's ke and is never scored.
+        pad = (-k_fp4.shape[0]) % 4
+        if pad:
+            k_fp4 = torch.nn.functional.pad(k_fp4, (0, 0, 0, pad))
+            k_sf = torch.nn.functional.pad(k_sf, (0, pad))
+        offsets = metadata.attn_metadata.topk_indices_offset
+        fp4_indexer_topk(
+            q_fp4,
+            q_sf,
+            weights.to(torch.bfloat16).contiguous(),
+            k_fp4,
+            k_sf,
+            ks,
+            ke,
+            self.index_topk,
+            out_offsets=None if offsets is None else offsets[: out.shape[0]],
+            out=out,
+        )
+        if metadata.topk_transform_method == TopkTransformMethod.PAGED:
+            topk_page_table_transform_(
+                out,
+                metadata.get_page_table_64(),
+                metadata.get_token_to_batch_idx()[: out.shape[0]],
+                metadata.attn_metadata.page_size,
+            )
 
     def _write_index_k_cache(
         self,

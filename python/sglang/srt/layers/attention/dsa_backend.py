@@ -4827,7 +4827,18 @@ class DeepseekSparseAttnBackend(
         page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
             page_table_1
         )
-        if self.attn_dcp_size > 1 and (not self.dsa_shards_index_k or dcp_partial):
+        if self.attn_dcp_size > 1 and dcp_partial:
+            # The sharded indexer (dcp_local_topk) already compacted this rank's
+            # local KV slots into page_table_1 and recorded their counts in
+            # metadata.dcp_topk_length; localizing again would double-divide.
+            assert metadata.dcp_topk_length is not None
+            seq_lens = metadata.dcp_topk_length
+            pad = page_table_1.shape[0] - seq_lens.shape[0]
+            if pad > 0:  # padded rows (DP / attention-TP padding) select nothing
+                seq_lens = torch.nn.functional.pad(seq_lens, (0, pad))
+            elif pad < 0:
+                seq_lens = seq_lens[: page_table_1.shape[0]]
+        elif replicated_dcp:
             page_table_1, seq_lens = localize_dcp_page_table(
                 self._dcp_page_table_cache,
                 metadata=metadata,

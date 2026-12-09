@@ -12,6 +12,7 @@ from typing import List, Optional, Sequence
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.parallel_state import get_world_group
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.communication.kda_dwdp.layout import (
     UnitLayout,
@@ -173,6 +174,42 @@ class DwdpWeights:
         self._prefetch.wait_issued()
 
 
+def _resolve_dwdp_group(
+    tp_group, group_members: Sequence[Sequence[int]], my_group: int
+):
+    """Return the Gloo process group for this rank's DWDP shard group.
+
+    Reuses ``tp_group.cpu_group`` directly when one DWDP group spans the whole
+    TP group (zero ``dist.new_group`` overhead, safe across PP stages).
+    Otherwise creates every subgroup in identical global order across the world
+    (required by ``torch.distributed.new_group`` under PP / multi-TP).
+    """
+    if len(group_members) == 1 and list(group_members[0]) == list(tp_group.ranks):
+        return tp_group.cpu_group
+
+    world_group = get_world_group()
+    if world_group.world_size == len(tp_group.ranks):
+        unique_groups = [tuple(m) for m in group_members]
+    else:
+        gathered: List[Optional[List[List[int]]]] = [None] * world_group.world_size
+        dist.all_gather_object(
+            gathered, [list(m) for m in group_members], group=world_group.cpu_group
+        )
+        unique_groups = sorted(
+            {tuple(m) for per_rank in gathered if per_rank for m in per_rank}
+        )
+
+    my_tuple = tuple(group_members[my_group])
+    selected = None
+    for members in unique_groups:
+        grp = dist.new_group(list(members), backend="gloo")
+        if members == my_tuple:
+            selected = grp
+    if selected is None:
+        raise RuntimeError(f"DWDP: failed to resolve subgroup {my_tuple}")
+    return selected
+
+
 class KdaDwdp:
     """The DWDP weight families of one Kimi-K3 model, and its per-layer hooks."""
 
@@ -189,10 +226,9 @@ class KdaDwdp:
         group_members, my_group, group_rank = shard_group_layout(
             list(tp_group.ranks), par.attn_tp_size, group_size, tp_group.rank_in_group
         )
-        # Every rank creates every subgroup, in the same order (torch.distributed contract).
-        groups = [dist.new_group(m, backend="gloo") for m in group_members]
+        group = _resolve_dwdp_group(tp_group, group_members, my_group)
         common = dict(
-            group=groups[my_group],
+            group=group,
             group_rank=group_rank,
             group_size=group_size,
             device=torch.device("cuda", torch.cuda.current_device()),
@@ -203,7 +239,9 @@ class KdaDwdp:
             if shared_expert_layers
             else None
         )
-        self.kda = DwdpWeights("KDA", kda_layers, **common)
+        self.kda = (
+            DwdpWeights("KDA", kda_layers, **common) if kda_layers else None
+        )
         self._families: List[DwdpWeights] = [
             w for w in (self.shared, self.kda) if w is not None
         ]

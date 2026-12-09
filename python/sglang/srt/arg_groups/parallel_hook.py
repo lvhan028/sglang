@@ -260,15 +260,14 @@ def handle_kda_dwdp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
+    replica_size = cfg.attn_dp_size * view.attn_cp_size
+    if replica_size <= 1 or replica_size % size != 0:
         raise ValueError(
-            f"--kda-dwdp-size ({size}) needs attention DP and must divide the "
-            f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
+            f"--kda-dwdp-size ({size}) needs attention DP or attention CP and "
+            f"must divide the attention replica size ({replica_size}; "
+            f"attention DP {cfg.attn_dp_size}, attention CP {view.attn_cp_size}, "
+            f"attention TP {attn_tp_size})."
         )
-    if view.attn_cp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support --attn-cp-size > 1.")
-    if cfg.pp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support pipeline parallelism.")
     if cfg.load_format in _KDA_DWDP_LOAD_FORMATS_REFUSED:
         raise ValueError(
             f"--kda-dwdp-size does not support --load-format {cfg.load_format}: "
@@ -289,6 +288,32 @@ def handle_kda_dwdp(server_args: Any):
         raise ValueError(
             "--kda-dwdp-size is only supported for Kimi-K3 "
             f"(got {hf_config.architectures[0]})."
+        )
+    text_config = getattr(hf_config, "text_config", hf_config)
+    shared_tp = (
+        attn_tp_size
+        if cfg.shared_experts_tp_size is None and cfg.enable_shared_experts_attn_tp
+        else cfg.shared_experts_tp_size
+    )
+    replicates_kda = not view.enable_cp_tp_group_sharing
+    replicates_shared = (
+        view.moe_a2a_backend != "none"
+        and shared_tp in (None, 1)
+        and (getattr(text_config, "num_shared_experts", 0) or 0) > 0
+    )
+    replicates_mla = bool(getattr(text_config, "full_attention_layer_ids", None))
+    replicates_latent = (
+        getattr(text_config, "routed_expert_hidden_size", None) is not None
+    )
+    if not (
+        replicates_kda or replicates_shared or replicates_mla or replicates_latent
+    ):
+        raise ValueError(
+            "--kda-dwdp-size has no replicated KDA, shared-expert, MLA, or "
+            "latent weights to shard under this topology: CP-TP group sharing "
+            "already shards KDA across TP, and no other replicated dense family "
+            f"is present (moe_a2a_backend={view.moe_a2a_backend!r}, "
+            f"shared_experts_tp_size={shared_tp!r})."
         )
     graph = cfg.cuda_graph_config
     for phase in ("prefill", "decode"):

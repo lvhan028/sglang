@@ -100,21 +100,21 @@ def shard_group_layout(
     ranks: Sequence[int], attn_tp: int, group_size: int, tp_rank: int
 ) -> Tuple[List[List[int]], int, int]:
     """(every DWDP group's member ranks, this rank's group index, its rank in the group)."""
-    dp_size = len(ranks) // attn_tp
-    if len(ranks) % attn_tp != 0 or dp_size % group_size != 0:
+    replica_size = len(ranks) // attn_tp
+    if len(ranks) % attn_tp != 0 or replica_size % group_size != 0:
         raise ValueError(
-            f"--kda-dwdp-size {group_size} must divide the attention-DP size "
-            f"{dp_size} (TP {len(ranks)}, attention TP {attn_tp})"
+            f"--kda-dwdp-size {group_size} must divide the attention replica size "
+            f"{replica_size} (TP {len(ranks)}, attention TP {attn_tp})"
         )
-    groups_per_slice = dp_size // group_size
+    groups_per_slice = replica_size // group_size
     members = [
         [ranks[(g * group_size + i) * attn_tp + a] for i in range(group_size)]
         for a in range(attn_tp)
         for g in range(groups_per_slice)
     ]
-    attn_tp_rank, dp_rank = tp_rank % attn_tp, tp_rank // attn_tp
+    attn_tp_rank, replica_rank = tp_rank % attn_tp, tp_rank // attn_tp
     return (
         members,
-        attn_tp_rank * groups_per_slice + dp_rank // group_size,
-        dp_rank % group_size,
+        attn_tp_rank * groups_per_slice + replica_rank // group_size,
+        replica_rank % group_size,
     )

@@ -107,6 +107,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -2170,7 +2171,7 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
-        self._kda_dwdp = kda_dwdp is not None
+        self._kda_dwdp = kda_dwdp is not None and kda_dwdp.kda is not None
         if self._kda_dwdp:
             if not self.use_full_rank_gate or self.head_group != "attn_tp":
                 raise ValueError(
@@ -3423,15 +3424,32 @@ class KimiK3LinearModel(nn.Module):
         self.kda_dwdp = None
         dwdp_size = get_parallel().kda_dwdp_size
         if dwdp_size is not None:
-            num_layers = config.num_hidden_layers
+            stage_start, stage_end = get_pp_indices(
+                config.num_hidden_layers,
+                self.pp_group.rank_in_group,
+                self.pp_group.world_size,
+            )
+            shard_kda = linear_attn_parallel_group() == "attn_tp"
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
             self.kda_dwdp = KdaDwdp(
                 group_size=dwdp_size,
-                kda_layers=[l for l in config.linear_layer_ids if l < num_layers],
+                kda_layers=(
+                    [
+                        l
+                        for l in config.linear_layer_ids
+                        if stage_start <= l < stage_end
+                    ]
+                    if shard_kda
+                    else ()
+                ),
                 shared_expert_layers=(
-                    [l for l in range(num_layers) if _is_moe_layer(config, l)]
+                    [
+                        l
+                        for l in range(stage_start, stage_end)
+                        if _is_moe_layer(config, l)
+                    ]
                     if shard_shared
                     else ()
                 ),

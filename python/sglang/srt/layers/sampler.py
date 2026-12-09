@@ -409,9 +409,13 @@ class Sampler(nn.Module):
             if backend in ("flashinfer", "intel_xpu"):
                 if sampling_info.need_min_p_sampling:
                     # Apply top-p before top-k renormalization to preserve the original
-                    # nucleus and match the other samplers' joint support.
-                    probs = top_p_renorm_prob(probs, sampling_info.top_ps)
-                    probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                    # nucleus and match the other samplers' joint support. A renorm is
+                    # the identity when no row asks for it, so skip it rather than
+                    # allocating a full [B, V] copy that changes nothing.
+                    if sampling_info.need_top_p_sampling:
+                        probs = top_p_renorm_prob(probs, sampling_info.top_ps)
+                    if sampling_info.need_top_k_sampling:
+                        probs = top_k_renorm_prob(probs, sampling_info.top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
                         probs, sampling_info.min_ps
                     )
@@ -821,6 +825,29 @@ def create_sampler(backend: Optional[str] = None) -> "Sampler":
     )
 
 
+def top_k_top_p_min_p_filter_sorted_probs_torch(
+    probs_sort: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    need_min_p_sampling: bool,
+) -> None:
+    """Zero, in place, the entries of descending-sorted ``probs_sort`` that
+    top-k, top-p, and min-p remove."""
+    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    probs_sort[
+        torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
+        >= top_ks.view(-1, 1)
+    ] = 0.0
+    # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
+    # sum, i.e. exactly the operand the subtraction below used to allocate.
+    probs_sum.sub_(probs_sort)
+    probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+    del probs_sum
+
+    if need_min_p_sampling:
+        min_p_thresholds = probs_sort[:, 0] * min_ps
+        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
@@ -857,16 +884,9 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
-    probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[
-        torch.arange(0, probs_sort.shape[-1], device=probs.device).view(1, -1)
-        >= top_ks.view(-1, 1)
-    ] = 0.0
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
-
-    if need_min_p_sampling:
-        min_p_thresholds = probs_sort[:, 0] * min_ps
-        probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
+    top_k_top_p_min_p_filter_sorted_probs_torch(
+        probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
+    )
 
     if sampling_seed is None:
         sampled_index = torch.multinomial(probs_sort, num_samples=1)
@@ -884,12 +904,18 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     if return_filtered_probs:
         selected_weight = torch.gather(probs_sort, 1, sampled_index).view(-1)
 
-    # int32 range is enough to represent the token ids
-    probs_idx = probs_idx.to(torch.int32)
-    batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(-1)
     if return_filtered_probs:
+        # int32 range is enough to represent the token ids
+        probs_idx = probs_idx.to(torch.int32)
+        batch_next_token_ids = torch.gather(
+            probs_idx, dim=1, index=sampled_index
+        ).view(-1)
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
-    return batch_next_token_ids
+    # Gather first: converting the whole [B, V] permutation to int32 only to read
+    # one column per row would allocate a full vocabulary for nothing.
+    return (
+        torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+    )
 
 
 def top_k_top_p_min_p_sampling_from_logits_ascend(

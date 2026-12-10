@@ -728,6 +728,19 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # Under shortest-prefill-first, park an in-flight chunked prefill when a
+    # waiting request with <= threshold uncached tokens can run exclusively in
+    # one pass (0 disables). Max consecutive parks bounds long-request starvation.
+    SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD = EnvInt(0)
+    SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE = EnvInt(2)
+    # Minimum number of resumed chunks an in-flight chunked prefill must execute
+    # between short-request parks (1 preserves legacy every-chunk parking; >1
+    # amortizes short-request overhead by batching arrivals across chunks).
+    SGLANG_SPF_PARK_CHUNK_MIN_CHUNKS_BETWEEN = EnvInt(1)
+    # Maximum number of chunks a short waiting request may span when parking an
+    # in-flight chunked prefill (1 preserves legacy single-chunk parking; 2 lets
+    # 16k-32k requests park a long request under 16k chunked prefill).
+    SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS = EnvInt(1)
 
     # ===================================================================
     # Scheduler polling, timeouts, and output

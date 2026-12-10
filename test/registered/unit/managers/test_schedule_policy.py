@@ -353,5 +353,285 @@ class TestShortestPrefillFirst(CustomTestCase):
                     )
 
 
+class TestShortestPrefillChunkPark(CustomTestCase):
+    """Tests for explicit chunk-level parking of long chunked prefills for short
+    waiting requests under SHORTEST_PREFILL_FIRST."""
+
+    def setUp(self):
+        self.policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            shortest_prefill_aging_factor=0.25,
+        )
+
+    def make_req(
+        self, rid: str, uncached: int, *, cached: int = 0, arrived_tokens: int = 0
+    ):
+        req = _make_req(rid, "", list(range(cached + uncached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        req.extend_end = cached
+        req.arrival_processed_tokens = arrived_tokens
+        return req
+
+    def test_disabled_by_default_and_for_other_policies(self):
+        long_req = self.make_req("long", 262144, cached=16384)
+        short_req = self.make_req("short", 4096)
+        self.assertFalse(
+            self.policy.should_park_chunked_req(
+                long_req, [short_req], processed_tokens=0, chunk_budget=16384
+            )
+        )
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(8192):
+            self.policy.policy = CacheAwarePolicy.HRRN
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=0, chunk_budget=16384
+                )
+            )
+            self.policy.policy = CacheAgnosticPolicy.FCFS
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=0, chunk_budget=16384
+                )
+            )
+
+    def test_parks_for_short_req_and_respects_threshold_aging_and_starvation_cap(self):
+        from sglang.srt.environ import envs
+
+        long_req = self.make_req("long", 262144, cached=16384, arrived_tokens=0)
+        short_req = self.make_req("short", 4096, arrived_tokens=16384)
+        medium_req = self.make_req("med", 32768, arrived_tokens=16384)
+
+        with (
+            envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(8192),
+            envs.SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE.override(2),
+        ):
+            # Short request (<= 8192) parks long_req.
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=16384, chunk_budget=16384
+                )
+            )
+            # Medium request (> 8192) alone does NOT park long_req.
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [medium_req], processed_tokens=16384, chunk_budget=16384
+                )
+            )
+            # Chunked req whose own remaining work is already <= threshold is NOT parked.
+            short_tail = self.make_req("tail", 4096, cached=262144)
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    short_tail, [short_req], processed_tokens=16384, chunk_budget=16384
+                )
+            )
+            # Consecutive park cap prevents starvation.
+            self.policy.record_chunk_park(long_req)
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=20480, chunk_budget=16384
+                )
+            )
+            self.policy.record_chunk_park(long_req)
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=24576, chunk_budget=16384
+                )
+            )
+            # Resuming resets the consecutive park counter.
+            self.policy.reset_chunk_park(long_req)
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=40960, chunk_budget=16384
+                )
+            )
+            # Aging: once long_req has waited long enough to outrank fresh short_req,
+            # parking stops (remaining=262144, aging=0.25 -> at 1,100,000 tokens rank=-12856 < 4096).
+            fresh_short = self.make_req("fresh", 4096, arrived_tokens=1_100_000)
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req,
+                    [fresh_short],
+                    processed_tokens=1_100_000,
+                    chunk_budget=16384,
+                )
+            )
+
+    def test_parked_chunk_candidate_actions(self):
+        from sglang.srt.environ import envs
+
+        long_req = self.make_req("long", 262144, cached=16384, arrived_tokens=0)
+        aged_medium = self.make_req("aged_med", 32768, arrived_tokens=0)
+        short_req = self.make_req("short", 4096, arrived_tokens=16384)
+        huge_req = self.make_req("huge", 524288, arrived_tokens=16384)
+
+        with envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(8192):
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    aged_medium, long_req, processed_tokens=16384
+                ),
+                "skip",
+            )
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    short_req, long_req, processed_tokens=16384
+                ),
+                "admit",
+            )
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    huge_req, long_req, processed_tokens=16384
+                ),
+                "stop",
+            )
+
+    def test_min_chunks_between_parks_enforces_periodic_batched_parking(self):
+        from sglang.srt.environ import envs
+
+        long_req = self.make_req("long", 262144, cached=16384, arrived_tokens=0)
+        short_req = self.make_req("short", 4096, arrived_tokens=16384)
+        with (
+            envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(16384),
+            envs.SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE.override(1),
+            envs.SGLANG_SPF_PARK_CHUNK_MIN_CHUNKS_BETWEEN.override(2),
+        ):
+            # Initial chunk (1 chunk done) < min_chunks(2): must run 2nd chunk first.
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=16384, chunk_budget=16384
+                )
+            )
+            self.policy.reset_chunk_park(long_req)
+            # After 2nd chunk, parking is allowed once.
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=32768, chunk_budget=16384
+                )
+            )
+            self.policy.record_chunk_park(long_req)
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=36864, chunk_budget=16384
+                )
+            )
+            # Running 1 chunk resets consecutive parks, but still needs 2nd chunk.
+            self.policy.reset_chunk_park(long_req)
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=53248, chunk_budget=16384
+                )
+            )
+            self.policy.reset_chunk_park(long_req)
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req, [short_req], processed_tokens=69632, chunk_budget=16384
+                )
+            )
+
+    def test_two_chunk_short_req_parking_and_depth_guard(self):
+        from sglang.srt.environ import envs
+
+        long_req = self.make_req("long", 200000, cached=32768, arrived_tokens=0)
+        two_chunk_req = self.make_req("two_chunk", 24576, arrived_tokens=32768)
+        too_long_req = self.make_req("too_long", 40960, arrived_tokens=32768)
+        short_req = self.make_req("short", 4096, arrived_tokens=32768)
+
+        # Default MAX_CHUNKS=1 keeps 24k out even when threshold=32768.
+        with envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(32768):
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req,
+                    [two_chunk_req],
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                )
+            )
+
+        # MAX_CHUNKS=2 admits 16k-32k requests while still rejecting >32k and
+        # refusing to nest parking when active_chunked_depth > 1.
+        with (
+            envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(32768),
+            envs.SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS.override(2),
+        ):
+            self.assertTrue(
+                self.policy.should_park_chunked_req(
+                    long_req,
+                    [two_chunk_req],
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    active_chunked_depth=1,
+                )
+            )
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req,
+                    [too_long_req],
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    active_chunked_depth=1,
+                )
+            )
+            self.assertFalse(
+                self.policy.should_park_chunked_req(
+                    long_req,
+                    [short_req],
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    active_chunked_depth=2,
+                )
+            )
+
+            # Candidate action caps work to rem_chunk_tokens + (max_chunks - 1) * budget
+            # so a co-batched 2-chunk request never spills into a 3rd pass.
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    two_chunk_req,
+                    long_req,
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    rem_chunk_tokens=16384,
+                ),
+                "admit",
+            )
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    two_chunk_req,
+                    long_req,
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    rem_chunk_tokens=12288,
+                ),
+                "admit",
+            )
+            near_32k_req = self.make_req("near_32k", 30720, arrived_tokens=32768)
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    near_32k_req,
+                    long_req,
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    rem_chunk_tokens=12288,
+                ),
+                "skip",
+            )
+            self.assertEqual(
+                self.policy.parked_chunk_candidate_action(
+                    too_long_req,
+                    long_req,
+                    processed_tokens=32768,
+                    chunk_budget=16384,
+                    rem_chunk_tokens=16384,
+                ),
+                "skip",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

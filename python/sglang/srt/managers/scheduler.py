@@ -4252,6 +4252,19 @@ class Scheduler(
         else:
             checkpoint_kv_cache(req, self.tree_cache)
 
+    def _queue_pending_chunked_abort(self, req: Req) -> None:
+        if self._pending_chunked_abort_req is None:
+            self._pending_chunked_abort_req = req
+            return
+        if self._pending_chunked_abort_req is req:
+            return
+        extra = getattr(self, "_extra_pending_chunked_aborts", None)
+        if extra is None:
+            extra = []
+            self._extra_pending_chunked_aborts = extra
+        if req not in extra:
+            extra.append(req)
+
     def process_pending_chunked_abort(self) -> None:
         """Abort an in-flight chunked-prefill request once it is safe to do so.
 
@@ -4267,34 +4280,39 @@ class Scheduler(
         its logprob offset is still accounted).
         Mirrors ``handle_bootstrap_failure``.
         """
-        req = self._pending_chunked_abort_req
-        if req is None:
-            return
-        if self.chunked_req is not req:
-            # Already past chunked prefill; the running-batch abort path handles
-            # it. Drop the marker once the request is actually gone.
-            if req.finished() or not req.kv.holds_kv:
-                self._pending_chunked_abort_req = None
-                return
-            # The request moved to another scheduler queue after abort_request
-            # deferred it, so retry against its current location.
+        pending: List[Req] = []
+        if self._pending_chunked_abort_req is not None:
+            pending.append(self._pending_chunked_abort_req)
             self._pending_chunked_abort_req = None
-            self.abort_request(AbortReq(rid=req.rid))
+        extra = getattr(self, "_extra_pending_chunked_aborts", None)
+        if extra:
+            pending.extend(extra)
+            extra.clear()
+        if not pending:
             return
 
-        reason = req.discard_output_reason or FINISH_ABORT("Aborted")
-        prepare_abort(req, reason.message, reason.status_code)
-        req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
-        req.clear_requested_finish()
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.release_prefill_sender(req, abort_sender=True)
-        # A client abort leaves the message to the tokenizer.
-        self.request_retirer.abort(
-            req, finished_reason=req.discard_output_reason and reason.to_json()
-        )
+        for req in pending:
+            if req not in self.chunked_reqs:
+                # Already past chunked prefill; the running-batch abort path handles
+                # it. Drop the marker once the request is actually gone.
+                if req.finished() or not req.kv.holds_kv:
+                    continue
+                # The request moved to another scheduler queue after abort_request
+                # deferred it, so retry against its current location.
+                self.abort_request(AbortReq(rid=req.rid))
+                continue
 
-        self._pending_chunked_abort_req = None
-        logger.debug(f"Abort chunked prefill request. {req.rid=}")
+            reason = req.discard_output_reason or FINISH_ABORT("Aborted")
+            prepare_abort(req, reason.message, reason.status_code)
+            req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+            req.clear_requested_finish()
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.release_prefill_sender(req, abort_sender=True)
+            # A client abort leaves the message to the tokenizer.
+            self.request_retirer.abort(
+                req, finished_reason=req.discard_output_reason and reason.to_json()
+            )
+            logger.debug(f"Abort chunked prefill request. {req.rid=}")
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -4377,15 +4395,16 @@ class Scheduler(
         for req in staged:
             self.finish_dllm_forward(req)
 
-        if self.chunked_req is not None:
-            # Move the chunked request out of the batch so that we can merge
+        for req in list(self.chunked_reqs):
+            # Move every chunked request out of the batch so that we can merge
             # only finished requests to running_batch.
-            reqs_to_exclude.add(self.chunked_req)
+            reqs_to_exclude.add(req)
 
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV, so nothing to stash.
-            if self.chunked_req.extend_end > self.chunked_req.prefix_len:
-                self.stash_chunked_request(self.chunked_req)
+            # A parked chunk (add_chunked_req found no budget, or explicitly
+            # parked for short requests) leaves extend_end at prefix_len: it
+            # computed no new KV, so nothing to stash.
+            if req.extend_end > req.prefix_len:
+                self.stash_chunked_request(req)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -4730,18 +4749,39 @@ class Scheduler(
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        initial_chunk_budget = adder.rem_chunk_tokens or 0
+        parked_for_short_req = False
         if resumed_req is not None:
-            resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                resumed_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
-            )
-            if adder.add_chunked_req(resumed_req) is None:
-                # Its last chunk is in this batch.
-                move([resumed_req], self.prefill_launched_reqs)
+            if envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.get() > 0:
+                parked_for_short_req = self.policy.should_park_chunked_req(
+                    resumed_req,
+                    self.waiting_queue,
+                    processed_tokens=self.processed_tokens_counter,
+                    chunk_budget=initial_chunk_budget,
+                    active_chunked_depth=len(self.chunked_reqs),
+                )
+            if not parked_for_short_req:
+                if envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.get() > 0:
+                    self.policy.reset_chunk_park(resumed_req)
+                resumed_req.init_next_round_input()
+                # When draining a nested short chunked request above a parked
+                # outer request, give it the full chunk budget so it finishes
+                # promptly instead of shrinking for waiting requests that
+                # chunk_parked will defer anyway.
+                adder.chunked_req_limit = (
+                    None
+                    if len(self.chunked_reqs) > 1
+                    else self.policy.shortest_prefill_chunk_limit(
+                        resumed_req,
+                        self.waiting_queue,
+                        adder.rem_chunk_tokens or 0,
+                        self.page_size,
+                        processed_tokens=self.processed_tokens_counter,
+                    )
+                )
+                if adder.add_chunked_req(resumed_req) is None:
+                    # Its last chunk is in this batch.
+                    move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -4773,9 +4813,12 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
-        # so no batch carries a chunked request it does not run.
+        # so no batch carries a chunked request it does not run. Explicit short-
+        # request parking is exempt and filtered below.
         chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            self.chunked_req is not None
+            and not parked_for_short_req
+            and self.chunked_req not in adder.can_run_list
         )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
@@ -4793,6 +4836,20 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
                 break
+            if parked_for_short_req:
+                park_action = self.policy.parked_chunk_candidate_action(
+                    req,
+                    resumed_req,
+                    processed_tokens=self.processed_tokens_counter,
+                    chunk_budget=initial_chunk_budget,
+                    rem_chunk_tokens=adder.rem_chunk_tokens,
+                )
+                if park_action == "stop":
+                    break
+                if park_action == "skip":
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
@@ -4881,9 +4938,17 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            allow_nested_chunk = (
+                parked_for_short_req
+                and envs.SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS.get() > 1
+                and len(self.chunked_reqs) == 1
+                and adder.new_chunked_req is None
+            )
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=(
+                    self.chunked_req is not None and not allow_nested_chunk
+                ),
                 truncation_align_size=self.truncation_align_size,
             )
 
@@ -4922,6 +4987,19 @@ class Scheduler(
                 ),
             )
 
+        if parked_for_short_req:
+            if adder.can_run_list:
+                self.policy.record_chunk_park(resumed_req)
+            else:
+                # No short candidate fit (e.g. KV/Mamba/LoRA/prefetch limits):
+                # resume the chunked request immediately in this pass so we
+                # never livelock or drop a step.
+                parked_for_short_req = False
+                self.policy.reset_chunk_park(resumed_req)
+                resumed_req.init_next_round_input()
+                if adder.add_chunked_req(resumed_req) is None:
+                    move([resumed_req], self.prefill_launched_reqs)
+
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
@@ -4949,8 +5027,13 @@ class Scheduler(
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
-            assert self.chunked_req is None
-            move([new_chunked_req], self.chunked_reqs)
+            if parked_for_short_req:
+                # Push the preempting short chunked request ahead of the parked
+                # outer request so it drains before the parked request resumes.
+                move([new_chunked_req], self.chunked_reqs, at=0)
+            else:
+                assert self.chunked_req is None
+                move([new_chunked_req], self.chunked_reqs)
         move(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
@@ -4967,6 +5050,11 @@ class Scheduler(
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # Create a new batch
+        batch_chunked_req = (
+            self.chunked_req
+            if self.chunked_req is not None and self.chunked_req in can_run_set
+            else None
+        )
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -4975,12 +5063,12 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
         )
 
         # A parked chunked request runs no chunk in this batch.
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            self.chunked_req in can_run_set
+            batch_chunked_req is not None
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -5003,7 +5091,9 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len
+                    if batch_chunked_req is not None
+                    else 0
                 ),
             ),
         )
@@ -5725,10 +5815,11 @@ class Scheduler(
 
         if self.enable_unified_cache_external_linker:
             failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
-            if self.chunked_req in failed:
-                # Result processing finishes the others; a chunked one is
-                # released like a client abort so its next chunk never runs.
-                self._pending_chunked_abort_req = self.chunked_req
+            for req in list(self.chunked_reqs):
+                if req in failed:
+                    # Result processing finishes the others; a chunked one is
+                    # released like a client abort so its next chunk never runs.
+                    self._queue_pending_chunked_abort(req)
 
         self._maybe_report_active_ranks()
 
@@ -6595,11 +6686,11 @@ class Scheduler(
             logger.debug(f"Abort queued request. {req.rid=}")
 
     def _abort_chunked(self, recv_req: AbortReq) -> None:
-        """Mark the chunked request; `process_pending_chunked_abort` aborts it at
-        the next schedule."""
-        if (chunked_req := self.chunked_req) is not None:
+        """Mark matching chunked request(s); `process_pending_chunked_abort`
+        aborts them at the next schedule."""
+        for chunked_req in list(self.chunked_reqs):
             if recv_req.matches(chunked_req.rid):
-                self._pending_chunked_abort_req = chunked_req
+                self._queue_pending_chunked_abort(chunked_req)
 
     def abort_request(self, recv_req: AbortReq):
         # Abort requests still waiting for encoder embeddings (EPD language-only)
@@ -6649,12 +6740,11 @@ class Scheduler(
             return
 
         if self.enable_overlap and self.last_batch:
-            if (
-                self.disaggregation_mode == DisaggregationMode.PREFILL
-                and (req := self.chunked_req) is not None
-            ):
-                # Retract skips the chunk step that sets this result's KV send boundary.
-                req.tmp_end_idx = min(req.extend_end, len(req.origin_input_ids))
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                for req in self.chunked_reqs:
+                    if req.extend_end > req.prefix_len:
+                        # Retract skips the chunk step that sets this result's KV send boundary.
+                        req.tmp_end_idx = min(req.extend_end, len(req.origin_input_ids))
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
         elif self.enable_overlap_mlx:
@@ -6696,12 +6786,10 @@ class Scheduler(
         # TODO(disagg-prefill-retract): tear the sender down (abort + release metadata
         # buffer + reset pending_bootstrap) before freeing KV, then retract for real.
         # Until then a weight-update pause leaves stale-weight prefix KV (off-policy).
-        if (
-            self.chunked_req is not None
-            and not self.chunked_req.finished()
-            and self.disaggregation_mode != DisaggregationMode.PREFILL
-        ):
-            retract_reqs.append(self.chunked_req)
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            for req in self.chunked_reqs:
+                if not req.finished():
+                    retract_reqs.append(req)
 
         if self.hisparse_coordinator is not None:
             # Only a running loop moves a staged request on;

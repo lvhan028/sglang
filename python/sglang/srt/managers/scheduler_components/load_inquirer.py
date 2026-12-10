@@ -18,6 +18,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.runtime_context import get_lora, get_parallel
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler_components.pool_stats_observer import (
         SchedulerPoolStatsObserver,
     )
@@ -58,11 +59,19 @@ class SchedulerLoadInquirer:
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
 
+    def _get_chunked_reqs(self) -> list[Req]:
+        lists = self.get_request_lists()
+        reqs = list(lists.get(ListKind.CHUNKED, ())) if lists else []
+        cr = self.get_chunked_req()
+        if cr is not None and cr not in reqs:
+            reqs.insert(0, cr)
+        return reqs
+
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
         """Get the total number of tokens pending prefill.
 
         This includes tokens from waiting queue requests plus remaining tokens
-        from the currently chunked request.
+        from any currently chunked (including parked) requests.
 
         Args:
             chunk_deduct: extra tokens to subtract from the chunked request's
@@ -73,9 +82,11 @@ class SchedulerLoadInquirer:
                 0 is correct.
         """
         num_pending_tokens = sum(req.seqlen for req in self.get_waiting_queue())
-        if self.get_chunked_req() is not None:
-            req = self.get_chunked_req()
-            num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
+        chunked_reqs = self._get_chunked_reqs()
+        if chunked_reqs:
+            num_pending_tokens += (
+                sum(req.seqlen - req.prefix_len for req in chunked_reqs) - chunk_deduct
+            )
         return num_pending_tokens
 
     def get_num_waiting_uncached_tokens(self) -> int:
@@ -100,8 +111,7 @@ class SchedulerLoadInquirer:
                 # The historical hit rate already includes admitted storage hits.
                 uncached = int(req.seqlen * cache_miss_rate)
             num_tokens += uncached
-        cr = self.get_chunked_req()
-        if cr is not None:
+        for cr in self._get_chunked_reqs():
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
         return num_tokens
 

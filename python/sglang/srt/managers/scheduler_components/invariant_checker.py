@@ -658,11 +658,13 @@ class SchedulerInvariantChecker:
                     )
                 owners[req] = kind
 
-        chunked_req = self.get_chunked_req()
+        chunked_reqs = set(lists.get(ListKind.CHUNKED, ()))
+        if (chunked_req := self.get_chunked_req()) is not None:
+            chunked_reqs.add(chunked_req)
 
         def live(reqs: Iterable[Req]) -> Set[Req]:
             return {
-                req for req in reqs if not req.finished() and req is not chunked_req
+                req for req in reqs if not req.finished() and req not in chunked_reqs
             }
 
         in_running_batch = {

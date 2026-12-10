@@ -630,6 +630,14 @@ class SchedulePolicy:
             )
         )
 
+    def _chunked_prefill_rank(
+        self, chunked_req: Req, processed_tokens: int
+    ) -> Tuple[int, float]:
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
+        chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
+        return remaining, chunked_rank
+
     def shortest_prefill_chunk_limit(
         self,
         chunked_req: Req,
@@ -645,9 +653,7 @@ class SchedulePolicy:
             or budget < 2 * page_size
         ):
             return None
-        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
-        chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
+        _, chunked_rank = self._chunked_prefill_rank(chunked_req, processed_tokens)
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
@@ -667,6 +673,102 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def should_park_chunked_req(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        *,
+        processed_tokens: int,
+        chunk_budget: int,
+        active_chunked_depth: int = 1,
+    ) -> bool:
+        """Return True to park ``chunked_req`` for this pass so short waiting
+        requests (<= SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD uncached tokens, up
+        to SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS * chunk_budget) can run an exclusive
+        fast batch without sharing a long-context batch with ``chunked_req``.
+
+        Guarded by SPF aging (the short request must strictly outrank the aged
+        chunked request), a consecutive-park cap to prevent starvation, and
+        single-level nesting (never park a preempting short chunked request).
+        """
+        if self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            return False
+        if active_chunked_depth > 1:
+            return False
+        threshold = envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.get()
+        if threshold <= 0 or chunk_budget <= 0 or not waiting_queue:
+            return False
+        max_consecutive = envs.SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE.get()
+        if (
+            max_consecutive <= 0
+            or getattr(chunked_req, "consecutive_chunk_parks", 0) >= max_consecutive
+        ):
+            return False
+        min_chunks = envs.SGLANG_SPF_PARK_CHUNK_MIN_CHUNKS_BETWEEN.get()
+        if (
+            min_chunks > 1
+            and getattr(chunked_req, "chunks_since_last_park", 1) < min_chunks
+        ):
+            return False
+        remaining, chunked_rank = self._chunked_prefill_rank(
+            chunked_req, processed_tokens
+        )
+        if remaining <= threshold:
+            return False
+        max_park_chunks = max(envs.SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS.get(), 1)
+        max_work = min(threshold, chunk_budget * max_park_chunks)
+        for req in waiting_queue:
+            if self._shortest_prefill_rank(req, processed_tokens) >= chunked_rank:
+                break
+            work = self._shortest_prefill_work(req)
+            if work <= max_work:
+                return True
+        return False
+
+    def parked_chunk_candidate_action(
+        self,
+        req: Req,
+        chunked_req: Req,
+        *,
+        processed_tokens: int,
+        chunk_budget: Optional[int] = None,
+        rem_chunk_tokens: Optional[int] = None,
+    ) -> str:
+        """Decide whether a waiting candidate may join an exclusive parked-chunk
+        short batch: ``"admit"``, ``"skip"`` (too long, keep scanning), or
+        ``"stop"`` (no higher-priority candidates remain)."""
+        threshold = envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.get()
+        _, chunked_rank = self._chunked_prefill_rank(chunked_req, processed_tokens)
+        if self._shortest_prefill_rank(req, processed_tokens) >= chunked_rank:
+            return "stop"
+        work = self._shortest_prefill_work(req)
+        max_work = threshold
+        if chunk_budget is not None and chunk_budget > 0:
+            max_park_chunks = max(envs.SGLANG_SPF_PARK_CHUNK_MAX_CHUNKS.get(), 1)
+            budget_cap = (
+                rem_chunk_tokens + (max_park_chunks - 1) * chunk_budget
+                if rem_chunk_tokens is not None
+                else chunk_budget * max_park_chunks
+            )
+            max_work = min(threshold, budget_cap)
+        if work > max_work:
+            return "skip"
+        return "admit"
+
+    @staticmethod
+    def record_chunk_park(chunked_req: Req) -> None:
+        chunked_req.consecutive_chunk_parks = (
+            getattr(chunked_req, "consecutive_chunk_parks", 0) + 1
+        )
+        chunked_req.chunks_since_last_park = 0
+
+    @staticmethod
+    def reset_chunk_park(chunked_req: Req) -> None:
+        chunked_req.consecutive_chunk_parks = 0
+        chunked_req.chunks_since_last_park = (
+            getattr(chunked_req, "chunks_since_last_park", 1) + 1
+        )
 
     @staticmethod
     def _sort_by_longest_prefix(

@@ -1266,9 +1266,10 @@ class SchedulerDisaggregationPrefillMixin:
 
             else:
                 # being chunked reqs' prefill is not finished
-                # Still chunking while it holds the chunked slot or has another
-                # step in flight; otherwise it yielded, and this was its last step.
-                still_chunking = self.chunked_req is req or req.inflight_steps > 1
+                # Still chunking while it holds a chunked slot (including while
+                # parked behind a short chunked request) or has another step in
+                # flight; otherwise it yielded, and this was its last step.
+                still_chunking = req in self.chunked_reqs or req.inflight_steps > 1
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):
@@ -1581,10 +1582,11 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
     ) -> None:
         reqs_to_exclude = set()
-        if (req := self.chunked_req) is not None:
+        for req in list(self.chunked_reqs):
             reqs_to_exclude.add(req)
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV to checkpoint or send.
+            # A parked chunk (add_chunked_req found no budget, or explicitly
+            # parked for short requests) leaves extend_end at prefix_len: it
+            # computed no new KV to checkpoint or send.
             computed = req.extend_end > req.prefix_len
             if computed:
                 self.checkpoint_disagg_prefill(req)
@@ -1612,8 +1614,8 @@ class SchedulerDisaggregationPrefillMixin:
             elif computed:
                 self.send_kv_chunk(req)
 
-            if self.chunked_req is not None:
-                running_batch.batch_is_full = False
+        if self.chunked_reqs:
+            running_batch.batch_is_full = False
 
         if last_batch and last_batch.forward_mode.is_extend():
             if last_batch.chunked_req:

@@ -257,5 +257,143 @@ class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):
                 )
 
 
+class TestShortestPrefillChunkParkOrchestration(TestHeldRowAdmission):
+    """End-to-end orchestration tests for explicit SPF chunk parking in
+    Scheduler._get_new_batch_prefill_raw."""
+
+    @staticmethod
+    def _make_spf_req(rid: str, uncached: int, *, cached: int = 0, holds_row: bool = False):
+        req = _Req(holds_row=holds_row)
+        req.rid = rid
+        req.origin_input_ids = list(range(cached + uncached))
+        req.output_ids = []
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        req.extend_end = cached
+        req.extend_len = 0
+        req.arrival_processed_tokens = 0
+        req.cache_request_handle = None
+        req.cache_salt = None
+        req.time_stats = SimpleNamespace(wait_queue_entry_time=0.0)
+        return req
+
+    def _build_spf_scheduler(self, chunked_req, waiting, adder_class):
+        from sglang.srt.managers.schedule_policy import SchedulePolicy
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        s = self._scheduler(
+            DisaggregationMode.PREFILL, [], chunked_req, waiting, adder_class=adder_class
+        )
+        s.tree_cache = RadixCache.create_simulated()
+        s.policy = SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=s.tree_cache,
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            shortest_prefill_aging_factor=0.25,
+        )
+        s.policy._compute_prefix_matches = lambda waiting, *args, **kwargs: set()
+        s.chunked_prefill_size = 16384
+        s.processed_tokens_counter = 16384
+        s._drop_unadmitted_match = Mock()
+        return s
+
+    def test_short_req_parks_chunked_req_exclusively_then_starvation_cap_resumes(self):
+        from sglang.srt.environ import envs
+
+        class _ChunkBudgetAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 16384
+
+            def add_chunked_req(self, req):
+                self.can_run_list.append(req)
+                req.extend_end = req.prefix_len + 16384
+                return req  # Still has more chunks.
+
+        long_req = self._make_spf_req("long", 262144, cached=16384, holds_row=True)
+        short_req = self._make_spf_req("short", 4096)
+        med_req = self._make_spf_req("med", 32768)
+        s = self._build_spf_scheduler(long_req, [short_req, med_req], _ChunkBudgetAdder)
+
+        captured = {}
+
+        def capture(can_run_list, *args, **kwargs):
+            captured["can_run_list"] = list(can_run_list)
+            captured["chunked_req"] = kwargs.get("chunked_req")
+            raise _BatchBuilt()
+
+        with (
+            envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(8192),
+            envs.SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE.override(1),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            # Pass 1: short_req parks long_req exclusively; med_req is skipped.
+            with self.assertRaises(_BatchBuilt):
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+            self.assertEqual(captured["can_run_list"], [short_req])
+            self.assertIsNone(captured["chunked_req"])
+            self.assertIs(s.chunked_req, long_req)
+            self.assertEqual(long_req.extend_end, long_req.prefix_len)
+            self.assertEqual(long_req.consecutive_chunk_parks, 1)
+
+            # Pass 2: max_consecutive=1 reached -> long_req MUST resume and reset counter.
+            short_req_2 = self._make_spf_req("short2", 2048)
+            move([short_req_2], s.waiting_queue)
+            with self.assertRaises(_BatchBuilt):
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+            self.assertIn(long_req, captured["can_run_list"])
+            self.assertIs(captured["chunked_req"], long_req)
+            self.assertEqual(long_req.consecutive_chunk_parks, 0)
+
+    def test_zero_deadlock_fallback_when_short_req_rejected(self):
+        from sglang.srt.environ import envs
+
+        class _RejectShortAdder(_Adder):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.rem_chunk_tokens = 16384
+
+            def add_chunked_req(self, req):
+                self.can_run_list.append(req)
+                req.extend_end = req.prefix_len + 16384
+                return req
+
+            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+                return AddReqResult.NO_TOKEN
+
+            def batch_is_full_after_rejection(self, req):
+                return False
+
+        long_req = self._make_spf_req("long", 262144, cached=16384, holds_row=True)
+        short_req = self._make_spf_req("short", 4096)
+        s = self._build_spf_scheduler(long_req, [short_req], _RejectShortAdder)
+
+        captured = {}
+
+        def capture(can_run_list, *args, **kwargs):
+            captured["can_run_list"] = list(can_run_list)
+            captured["chunked_req"] = kwargs.get("chunked_req")
+            raise _BatchBuilt()
+
+        with (
+            envs.SGLANG_SPF_PARK_CHUNK_SHORT_THRESHOLD.override(8192),
+            envs.SGLANG_SPF_PARK_CHUNK_MAX_CONSECUTIVE.override(2),
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt):
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+        # Short request failed admission -> long_req immediately resumed in same pass!
+        self.assertEqual(captured["can_run_list"], [long_req])
+        self.assertIs(captured["chunked_req"], long_req)
+        self.assertEqual(long_req.consecutive_chunk_parks, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

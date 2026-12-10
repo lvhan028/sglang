@@ -2590,6 +2590,11 @@ class Envs:
     SGLANG_K3_SHARDED_MOE = EnvBool(True)
     # Use the ROCm radix-4 router for covered K3 top-k workloads.
     SGLANG_K3_RADIX4_TOPK = EnvBool(False)
+    # Max per-rank tokens for K3 dual-stream shared-expert SBO overlap
+    # (<0 = unbounded, 0 = always serialize on main stream, >0 = overlap up to N
+    # tokens/rank and serialize large prefill chunks above N to avoid MegaMoE
+    # SM starvation on alt_stream).
+    SGLANG_K3_SBO_SHARED_OVERLAP_MAX_TOKENS = EnvInt(-1)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_CACHE_CAPACITY = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)

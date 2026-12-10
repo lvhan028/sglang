@@ -778,6 +778,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             and self.shared_experts is not None
             and self.alt_stream is not None
         )
+        # Per-rank token cap for dual-stream shared-expert overlap (<0 = unbounded,
+        # 0 = always serialize on the main stream). Serializing large prefill chunks
+        # avoids MegaMoE (146/148 SMs on Blackwell) starving shared experts on alt_stream.
+        self._sbo_shared_overlap_max_tokens = (
+            envs.SGLANG_K3_SBO_SHARED_OVERLAP_MAX_TOKENS.get()
+        )
 
         if self.use_latent_moe:
             latent_quant_config = (
@@ -1315,11 +1321,17 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             gathered_shared_output, hidden_states
         )
 
+    def _should_overlap_shared_experts(self, num_tokens: int) -> bool:
+        if not self._sbo_shared_overlap:
+            return False
+        max_tokens = getattr(self, "_sbo_shared_overlap_max_tokens", -1)
+        return max_tokens < 0 or num_tokens <= max_tokens
+
     def _can_overlap_shared_experts_npu(self, hidden_states: torch.Tensor) -> bool:
         if not (
             _is_npu
             and envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.get()
-            and self._sbo_shared_overlap
+            and self._should_overlap_shared_experts(hidden_states.shape[0])
             and self._shared_experts_tp_comm
             and self.use_latent_moe
             and hidden_states.shape[0] > 0
@@ -1359,6 +1371,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         # boundaries:
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
+        use_sbo_overlap = self._should_overlap_shared_experts(hidden_states.shape[0])
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
         shared_input = None
         shared_output = None
@@ -1378,7 +1391,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
-            if self._sbo_shared_overlap:
+            if use_sbo_overlap:
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
@@ -1455,7 +1468,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
 
         # Give the NPU shared-expert branch a head start. At this point
         # hidden_states is the decoder layer's post-attention RMSNorm output.
-        if _is_npu and self._sbo_shared_overlap:
+        if _is_npu and use_sbo_overlap:
             issue_shared()
 
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
@@ -1475,7 +1488,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             # fp32 logits reach the radix router from moe_fused_gate.
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
-        if not (_is_npu and self._sbo_shared_overlap):
+        if not (_is_npu and use_sbo_overlap):
             issue_shared()
 
         if not self.use_latent_moe:

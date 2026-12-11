@@ -19,6 +19,7 @@ from sglang.kernels.ops.quantization.fp4_indexer_quant import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
+    _index_k_dcp,
     _index_k_write_targets,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -187,6 +188,23 @@ class Fp4Indexer(Indexer):
         *,
         write_buf: Optional[torch.Tensor] = None,
     ) -> None:
+        dcp_size, dcp_rank = _index_k_dcp()
+        if dcp_size > 1:
+            buf = (
+                write_buf
+                if write_buf is not None
+                else pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+            )
+            store_fp4_index_k_cache(
+                key,
+                buf,
+                out_cache_loc.contiguous(),
+                page_size=pool.index_page_size,
+                rne=True,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )
+            return
         if write_buf is not None:
             store_fp4_index_k_cache(
                 key,

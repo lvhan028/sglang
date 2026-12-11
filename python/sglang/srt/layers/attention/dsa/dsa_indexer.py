@@ -676,6 +676,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.bf16_head_gate
             and self.skip_rope
             and not self.use_dsa_indexer_fusion
+            # The fused decode path quantizes Q to FP8; an FP4 indexer quantizes its own.
+            and type(self)._quantize_query is Indexer._quantize_query
             and self.wk.weight.dtype == torch.bfloat16
             and self.weights_proj.weight.dtype == torch.bfloat16
         ):

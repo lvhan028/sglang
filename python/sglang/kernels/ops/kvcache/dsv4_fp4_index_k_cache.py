@@ -19,11 +19,20 @@ def _store_fp4_index_k_cache_kernel(
     page_size: tl.constexpr,
     cache_stride: tl.constexpr,
     BLOCK: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    dcp_rank,
 ):
     token_id = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK)
     # int64: a strided page offset can exceed int32 range.
     cache_loc = tl.load(loc + token_id).to(tl.int64)
+    if cache_loc < 0:
+        return
+    if DCP_SIZE > 1:
+        if (cache_loc % DCP_SIZE) != dcp_rank:
+            return
+        cache_loc = cache_loc // DCP_SIZE
+
+    offsets = tl.arange(0, BLOCK)
     page = cache_loc // page_size
     page_offset = cache_loc - page * page_size
 
@@ -46,8 +55,13 @@ def store_fp4_index_k_cache(
     *,
     page_size: int,
     rne: bool = False,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ) -> None:
     assert input.shape[-1] == 128
+    assert dcp_size >= 1 and 0 <= dcp_rank < dcp_size, (
+        f"invalid dcp_size/dcp_rank: {dcp_size}, {dcp_rank}"
+    )
     k_fp4, k_sf = quantize_fp4_indexer_tensor(input.contiguous(), rne=rne)
     n_tokens = input.numel() // input.shape[-1]
     assert k_fp4.shape == (n_tokens, 64)
@@ -55,17 +69,23 @@ def store_fp4_index_k_cache(
     assert cache.shape[1] == page_size * INDEX_K_SLOT_BYTES
     # Pages may be slices of larger per-page entries; the kernel follows stride(0).
     assert cache.stride(1) == 1, f"{cache.stride()=}"
+    if not loc.is_contiguous():
+        loc = loc.contiguous()
+    assert loc.numel() == n_tokens, f"{loc.shape=} != ({n_tokens},)"
 
     if n_tokens == 0:
         return
+    cache_stride = cache.stride(0) if cache.shape[0] > 1 else cache.shape[1]
     _store_fp4_index_k_cache_kernel[(n_tokens,)](
         k_fp4.view(torch.uint8),
         k_sf,
         cache,
         loc,
         page_size,
-        cache.stride(0),
+        cache_stride,
         BLOCK=64,
+        DCP_SIZE=dcp_size,
+        dcp_rank=dcp_rank,
     )
 
 
@@ -82,21 +102,29 @@ def _gather_fp4_index_k_kernel(
 ):
     # int32 view of a page: page_size * 16 payload words, then page_size scale words.
     rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
-    valid = rows < n
-    slot = tl.load(slots + rows, valid, 0).to(tl.int64)
-    page = slot // page_size
-    offset = slot - page * page_size
+    row_valid = rows < n
+    slot = tl.load(slots + rows, row_valid, -1).to(tl.int64)
+    slot_valid = row_valid & (slot >= 0)
+    safe_slot = tl.where(slot_valid, slot, 0)
+    page = safe_slot // page_size
+    offset = safe_slot - page * page_size
     page_base = cache + page * cache_stride
     words = tl.arange(0, 16)
     payload_words = tl.load(
-        page_base[:, None] + offset[:, None] * 16 + words[None, :], valid[:, None]
+        page_base[:, None] + offset[:, None] * 16 + words[None, :],
+        slot_valid[:, None],
+        0,
     )
     tl.store(
         payload + rows[:, None].to(tl.int64) * 16 + words[None, :],
         payload_words,
-        valid[:, None],
+        row_valid[:, None],
     )
-    tl.store(scales + rows, tl.load(page_base + page_size * 16 + offset, valid), valid)
+    tl.store(
+        scales + rows,
+        tl.load(page_base + page_size * 16 + offset, slot_valid, 0),
+        row_valid,
+    )
 
 
 def gather_fp4_index_k(

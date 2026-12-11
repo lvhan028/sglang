@@ -243,6 +243,67 @@ class TestFp4IndexerLiteTopK(CustomTestCase):
                 out,
             )
 
+    def test_write_index_k_cache_passes_dcp_sharding(self):
+        indexer = _make_stub_fp4_indexer()
+        buf = torch.zeros((2, 64 * 68), dtype=torch.uint8)
+        key = torch.randn((4, 128), dtype=torch.bfloat16)
+        loc = torch.tensor([0, 3, 11, 1000], dtype=torch.int64)
+        pool = SimpleNamespace(
+            index_page_size=64,
+            get_index_k_with_scale_buffer=lambda layer_id: buf,
+        )
+        captured = {}
+
+        def fake_store(k, cache_buf, loc_arg, *, page_size, rne, dcp_size=1, dcp_rank=0):
+            captured["k"] = k
+            captured["buf"] = cache_buf
+            captured["loc"] = loc_arg
+            captured["page_size"] = page_size
+            captured["rne"] = rne
+            captured["dcp_size"] = dcp_size
+            captured["dcp_rank"] = dcp_rank
+
+        with (
+            patch.object(dsa_fp4_indexer, "_index_k_dcp", return_value=(8, 3)),
+            patch.object(
+                dsa_fp4_indexer, "store_fp4_index_k_cache", side_effect=fake_store
+            ),
+        ):
+            indexer._write_index_k_cache(
+                forward_batch=SimpleNamespace(),
+                pool=pool,
+                layer_id=4,
+                key=key,
+                act_quant=None,
+                out_cache_loc=loc,
+            )
+
+        self.assertIs(captured["buf"], buf)
+        self.assertEqual(captured["page_size"], 64)
+        self.assertTrue(captured["rne"])
+        self.assertEqual(captured["dcp_size"], 8)
+        self.assertEqual(captured["dcp_rank"], 3)
+        self.assertTrue(torch.equal(captured["loc"], loc))
+
+    def test_prepare_merged_k_gate_skips_fp4_indexer(self):
+        from sglang.srt.layers.attention.dsa import dsa_indexer
+
+        indexer = _make_stub_fp4_indexer(n_heads=32, head_dim=128)
+        indexer.rocm_nope_prologue = None
+        indexer.bf16_head_gate = True
+        indexer.skip_rope = True
+        indexer.use_dsa_indexer_fusion = False
+        indexer._wk_gate_weight = None
+        indexer.wk = SimpleNamespace(weight=torch.randn((128, 3584), dtype=torch.bfloat16))
+        indexer.weights_proj = SimpleNamespace(
+            weight=torch.randn((32, 3584), dtype=torch.bfloat16)
+        )
+
+        with patch.object(dsa_indexer, "_is_cuda", True):
+            indexer.prepare_merged_k_gate()
+
+        self.assertIsNone(indexer._wk_gate_weight)
+
 
 if __name__ == "__main__":
     unittest.main()

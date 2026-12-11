@@ -1139,6 +1139,13 @@ inline void transfer_kv_page_first_direct_impl(
   }
   static const bool use_v13_signature = runtime_version >= 13000;
 
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  // cudaMemcpyBatchAsync rejects the legacy NULL stream.
+  if (stream == nullptr) {
+    fallback_to_page_copy();
+    return;
+  }
+
   size_t num_copies = 0;
   std::vector<void*> batch_srcs;
   std::vector<void*> batch_dsts;
@@ -1146,7 +1153,6 @@ inline void transfer_kv_page_first_direct_impl(
   std::vector<size_t> attrs_idxs(1, 0);
   cudaMemcpyAttributes attrs{};
   const int device_id = at::cuda::current_device();
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   auto append_copy = [&](void* src, void* dst, size_t size_bytes) {
     batch_srcs.push_back(src);
@@ -1269,6 +1275,7 @@ inline void transfer_kv_page_first_direct_impl(
              stream);
     }
     if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver) {
+      (void)cudaGetLastError();
       fallback_to_page_copy();
       return;
     }

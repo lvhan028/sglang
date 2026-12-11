@@ -270,6 +270,7 @@ class DSAIndexerPoolHost(HostKVCache):
         self.staging_buffer = None
         if (
             self.layout != "page_first"
+            or self._layer_sharded
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
@@ -438,13 +439,51 @@ class DSAIndexerPoolHost(HostKVCache):
         else:
             raise ValueError(f"Unsupported IO backend: {io_backend}")
 
+    @staticmethod
+    def _can_use_layer_sharded_all_layer_backup(
+        pool, device_pool, io_backend: str
+    ) -> bool:
+        if not (
+            (io_backend == "kernel" and pool.layout == "page_first")
+            or (io_backend == "direct" and pool.layout == "page_first_direct")
+        ):
+            return False
+        if io_backend == "direct":
+            buffers = getattr(pool, "packed_device_index_buffers", ())
+            num_buffers = len(buffers)
+        else:
+            ptrs = getattr(pool, "index_k_device_ptrs", None)
+            num_buffers = 0 if ptrs is None else len(ptrs)
+        if num_buffers == 0 or num_buffers > pool.layer_num:
+            return False
+
+        # All-layer LF->PF kernels write buffers [0..N-1] contiguously into
+        # host layers [0..N-1].  Guard against non-contiguous layer mappings or
+        # padded/subset owned+draft layers that do not match [0..N-1].
+        if hasattr(pool, "_device_to_host_layer"):
+            owned_layers = pool._owned_device_layer_ids(device_pool)
+            draft_layers = getattr(pool, "_draft_device_layer_ids", ())
+            try:
+                host_layers = [
+                    pool._host_layer_index(lid, device_pool) for lid in owned_layers
+                ] + [pool._draft_host_layer(lid) for lid in draft_layers]
+            except KeyError:
+                return False
+            if host_layers != list(range(num_buffers)):
+                return False
+        return True
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
         assert not getattr(self, "_is_dummy", False), (
             "backup on a dummy (non-src DSA) host pool"
         )
-        if self._is_device_layer_sharded(device_pool):
+        if self._is_device_layer_sharded(device_pool) and not (
+            DSAIndexerPoolHost._can_use_layer_sharded_all_layer_backup(
+                self, device_pool, io_backend
+            )
+        ):
             for layer_id in self._owned_device_layer_ids(device_pool):
                 self._backup_from_device_per_layer(
                     device_pool, host_indices, device_indices, layer_id, io_backend
@@ -475,7 +514,10 @@ class DSAIndexerPoolHost(HostKVCache):
                     num_layers=self.layer_num,
                 )
             elif self.layout == "page_first":
-                if self.can_use_write_back_jit:
+                if (
+                    self.can_use_write_back_jit
+                    and host_page_indices.device.type == "cpu"
+                ):
                     jit_transfer_hicache_all_layer_mla_staged_lf_pf(
                         ptr_src=self.index_k_device_ptrs,
                         src_indices=device_page_indices,
@@ -493,7 +535,7 @@ class DSAIndexerPoolHost(HostKVCache):
                         dst_indices=host_page_indices,
                         item_size=self.indexer_page_stride_size,
                         dst_layout_dim=self.indexer_layout_dim,
-                        num_layers=self.layer_num,
+                        num_layers=len(self.index_k_device_ptrs),
                     )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

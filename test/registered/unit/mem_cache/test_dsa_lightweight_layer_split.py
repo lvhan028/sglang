@@ -2220,6 +2220,484 @@ class TestIndexKeyAsyncPrefetchAndLocalWrite(unittest.TestCase):
             for s in scopes:
                 s.__exit__(None, None, None)
 
+    def test_layer_sharded_kernel_page_first_all_layer_backup(self):
+        """Layer-sharded MLA and DSA host pools under io_backend='kernel' +
+        layout='page_first' must take the all-layer write-back path using the
+        exact owned-layer count (e.g. 2 owned layers inside a 3-layer padded
+        host buffer on the last CP rank) rather than looping per-layer."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        # 1) MLATokenToKVPoolHost: 2 owned layers inside a 3-layer host buffer.
+        mla_calls = []
+        dev_ptrs = torch.tensor([111, 222], dtype=torch.uint64)
+        mla_stub = SimpleNamespace(
+            _is_dummy=False,
+            dcp_size=1,
+            dcp_rank=0,
+            _layer_shard_enabled=True,
+            layout="page_first",
+            layer_num=3,
+            token_stride_size=576,
+            layout_dim=576 * 3,
+            device_data_ptrs=dev_ptrs,
+            device_kv_buffers=(),
+            can_use_write_back_jit=False,
+            can_use_jit=True,
+            device_rows_packed=True,
+            kv_buffer="host_kv",
+            page_size=64,
+            _require_packed_device_rows=lambda _name: None,
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_mla_lf_pf",
+            side_effect=lambda **kw: mla_calls.append(kw),
+        ):
+            MLATokenToKVPoolHost.backup_from_device_all_layer(
+                mla_stub, None, "host_idx", "dev_idx", "kernel"
+            )
+        self.assertEqual(len(mla_calls), 1)
+        self.assertEqual(mla_calls[0]["num_layers"], 2)
+        self.assertEqual(mla_calls[0]["dst_layout_dim"], 576 * 3)
+
+        # 2) DSAIndexerPoolHost: GPU-index all-layer lf_pf write-back.
+        dsa_calls = []
+        dsa_ptrs = torch.tensor([333, 444], dtype=torch.uint64)
+        dsa_stub = SimpleNamespace(
+            _is_dummy=False,
+            _layer_sharded=True,
+            _is_device_layer_sharded=lambda _dp: True,
+            layout="page_first",
+            layer_num=2,
+            indexer_page_stride_size=8448,
+            indexer_layout_dim=8448 * 2,
+            can_use_write_back_jit=False,
+            index_k_device_ptrs=dsa_ptrs,
+            index_k_with_scale_buffer="dsa_host",
+            _get_indexer_page_indices=lambda h, d: (h, d),
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_all_layer_mla_lf_pf",
+            side_effect=lambda **kw: dsa_calls.append(kw),
+        ):
+            DSAIndexerPoolHost.backup_from_device_all_layer(
+                dsa_stub, None, torch.tensor([0]), torch.tensor([1]), "kernel"
+            )
+        self.assertEqual(len(dsa_calls), 1)
+        self.assertEqual(dsa_calls[0]["num_layers"], 2)
+        self.assertEqual(dsa_calls[0]["item_size"], 8448)
+        self.assertEqual(dsa_calls[0]["dst_layout_dim"], 8448 * 2)
+
+    def test_layer_sharded_direct_page_first_direct_all_layer_backup(self):
+        """Layer-sharded MLA and DSA host pools under io_backend='direct' +
+        layout='page_first_direct' must take the all-layer write-back path using
+        only the owned device buffers rather than looping per-layer."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        # 1) MLATokenToKVPoolHost: 2 owned layers inside a 3-layer padded host buffer.
+        mla_calls = []
+        dev_bufs = ("dev_l0", "dev_l1")
+        mla_stub = SimpleNamespace(
+            _is_dummy=False,
+            dcp_size=1,
+            dcp_rank=0,
+            _layer_shard_enabled=True,
+            layout="page_first_direct",
+            layer_num=3,
+            target_layer_num=3,
+            _target_layer_indices=(9, 10),
+            _device_layer_num=11,
+            _draft_layer_num=0,
+            _host_layer_by_controller={9: 0, 10: 1},
+            device_data_ptrs=None,
+            device_kv_buffers=dev_bufs,
+            kv_buffer="host_kv",
+            page_size=64,
+            _require_packed_device_rows=lambda _name: None,
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=lambda **kw: mla_calls.append(kw),
+        ):
+            MLATokenToKVPoolHost.backup_from_device_all_layer(
+                mla_stub, None, "host_idx", "dev_idx", "direct"
+            )
+        self.assertEqual(len(mla_calls), 1)
+        self.assertEqual(mla_calls[0]["src_ptrs"], dev_bufs)
+        self.assertEqual(mla_calls[0]["dst_ptrs"], ["host_kv"])
+        self.assertEqual(mla_calls[0]["page_size"], 64)
+
+        # 2) DSAIndexerPoolHost: 2 owned layers under direct + page_first_direct.
+        dsa_calls = []
+        dsa_bufs = ["dsa_l0", "dsa_l1"]
+        dsa_stub = SimpleNamespace(
+            _is_dummy=False,
+            _layer_sharded=True,
+            _is_device_layer_sharded=lambda _dp: True,
+            layout="page_first_direct",
+            layer_num=2,
+            _device_to_host_layer={9: 0, 10: 1},
+            _owned_device_layer_ids=lambda _dp: [9, 10],
+            _draft_device_layer_ids=[],
+            _host_layer_index=lambda lid, _dp=None: {9: 0, 10: 1}[lid],
+            _draft_host_layer=lambda lid: lid,
+            packed_device_index_buffers=dsa_bufs,
+            index_k_with_scale_buffer="dsa_host",
+            _get_indexer_page_indices=lambda h, d: (h, d),
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=lambda **kw: dsa_calls.append(kw),
+        ):
+            DSAIndexerPoolHost.backup_from_device_all_layer(
+                dsa_stub, None, torch.tensor([0]), torch.tensor([1]), "direct"
+            )
+        self.assertEqual(len(dsa_calls), 1)
+        self.assertEqual(dsa_calls[0]["src_ptrs"], dsa_bufs)
+        self.assertEqual(dsa_calls[0]["dst_ptrs"], ["dsa_host"])
+        self.assertEqual(dsa_calls[0]["page_size"], 1)
+
+    def test_layer_sharded_all_layer_backup_guards_mtp_draft_and_non_contiguous(self):
+        """All-layer LF->PF backup must not fire when MTP draft leaves a padding
+        gap on an asymmetric LayerSplit rank, when host layer IDs are
+        non-contiguous, or when a rank owns zero layers."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        # 1) MLA: 2 owned target layers in 3-layer padded host buffer + 1 MTP draft
+        #    at host slot 3 -> [0, 1, 3] has a gap at host slot 2.
+        for io_backend, layout, patch_target in (
+            (
+                "direct",
+                "page_first_direct",
+                "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_direct_lf_pf",
+            ),
+            (
+                "kernel",
+                "page_first",
+                "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_mla_lf_pf",
+            ),
+        ):
+            per_layer_calls = []
+            mla_mtp_stub = SimpleNamespace(
+                _is_dummy=False,
+                dcp_size=1,
+                dcp_rank=0,
+                _layer_shard_enabled=True,
+                layout=layout,
+                layer_num=4,
+                target_layer_num=3,
+                _target_layer_indices=(9, 10),
+                _device_layer_num=11,
+                _draft_layer_num=1,
+                _host_layer_by_controller={9: 0, 10: 1, 11: 3},
+                device_data_ptrs=torch.tensor([1, 2, 3], dtype=torch.uint64),
+                device_kv_buffers=("t0", "t1", "d0"),
+                can_use_write_back_jit=False,
+                can_use_jit=False,
+                device_rows_packed=True,
+                kv_buffer="host_kv",
+                page_size=64,
+                token_stride_size=576,
+                layout_dim=576 * 4,
+                _require_packed_device_rows=lambda _name: None,
+                _backup_from_device_per_layer=lambda h, d, lid, io, is_draft=False: per_layer_calls.append(
+                    (lid, is_draft)
+                ),
+            )
+            with patch(
+                patch_target,
+                side_effect=AssertionError("must not call all-layer backup"),
+            ):
+                MLATokenToKVPoolHost.backup_from_device_all_layer(
+                    mla_mtp_stub, None, "host_idx", "dev_idx", io_backend
+                )
+            self.assertEqual(per_layer_calls, [(9, False), (10, False), (11, True)])
+
+        # 2) MLA: non-contiguous host layer mapping -> falls back to per-layer.
+        non_contig_calls = []
+        mla_non_contig = SimpleNamespace(
+            _is_dummy=False,
+            dcp_size=1,
+            dcp_rank=0,
+            _layer_shard_enabled=True,
+            layout="page_first_direct",
+            layer_num=3,
+            target_layer_num=3,
+            _target_layer_indices=(0, 2),
+            _device_layer_num=4,
+            _draft_layer_num=0,
+            _host_layer_by_controller={0: 0, 2: 2},
+            device_data_ptrs=None,
+            device_kv_buffers=("t0", "t2"),
+            kv_buffer="host_kv",
+            page_size=64,
+            _require_packed_device_rows=lambda _name: None,
+            _backup_from_device_per_layer=lambda h, d, lid, io, is_draft=False: non_contig_calls.append(
+                lid
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=AssertionError("must not call all-layer backup"),
+        ):
+            MLATokenToKVPoolHost.backup_from_device_all_layer(
+                mla_non_contig, None, "host_idx", "dev_idx", "direct"
+            )
+        self.assertEqual(non_contig_calls, [0, 2])
+
+        # 3) MLA: zero owned layers -> safe no-op, never calls C++ transfer.
+        mla_empty = SimpleNamespace(
+            _is_dummy=False,
+            dcp_size=1,
+            dcp_rank=0,
+            _layer_shard_enabled=True,
+            layout="page_first_direct",
+            layer_num=3,
+            target_layer_num=3,
+            _target_layer_indices=(),
+            _device_layer_num=4,
+            _draft_layer_num=0,
+            _host_layer_by_controller={},
+            device_data_ptrs=torch.empty(0, dtype=torch.uint64),
+            device_kv_buffers=(),
+            kv_buffer="host_kv",
+            page_size=64,
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.mla.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=AssertionError("must not call all-layer backup"),
+        ):
+            MLATokenToKVPoolHost.backup_from_device_all_layer(
+                mla_empty, None, "host_idx", "dev_idx", "direct"
+            )
+
+        # 4) DSA: non-contiguous host layers (e.g. [0, 2]) and empty buffers.
+        dsa_per_layer = []
+        dsa_non_contig = SimpleNamespace(
+            _is_dummy=False,
+            _layer_sharded=True,
+            _is_device_layer_sharded=lambda _dp: True,
+            layout="page_first_direct",
+            layer_num=3,
+            _device_to_host_layer={0: 0, 2: 2},
+            _owned_device_layer_ids=lambda _dp: [0, 2],
+            _draft_device_layer_ids=[],
+            _host_layer_index=lambda lid, _dp=None: {0: 0, 2: 2}[lid],
+            _draft_host_layer=lambda lid: lid,
+            packed_device_index_buffers=["b0", "b2"],
+            index_k_device_ptrs=torch.tensor([1, 2], dtype=torch.uint64),
+            index_k_with_scale_buffer="dsa_host",
+            _get_indexer_page_indices=lambda h, d: (h, d),
+            _backup_from_device_per_layer=lambda dp, h, d, lid, io, is_draft=False: dsa_per_layer.append(
+                lid
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=AssertionError("must not call all-layer backup"),
+        ):
+            DSAIndexerPoolHost.backup_from_device_all_layer(
+                dsa_non_contig, None, torch.tensor([0]), torch.tensor([1]), "direct"
+            )
+        self.assertEqual(dsa_per_layer, [0, 2])
+
+        dsa_empty = SimpleNamespace(
+            _is_dummy=False,
+            _layer_sharded=True,
+            _is_device_layer_sharded=lambda _dp: True,
+            layout="page_first_direct",
+            layer_num=0,
+            _device_to_host_layer={},
+            _owned_device_layer_ids=lambda _dp: [],
+            _draft_device_layer_ids=[],
+            packed_device_index_buffers=[],
+            index_k_device_ptrs=torch.empty(0, dtype=torch.uint64),
+            index_k_with_scale_buffer="dsa_host",
+            _backup_from_device_per_layer=MagicMock(
+                side_effect=AssertionError("must not call per-layer backup")
+            ),
+        )
+        with patch(
+            "sglang.srt.mem_cache.pool_host.dsa.transfer_kv_all_layer_direct_lf_pf",
+            side_effect=AssertionError("must not call all-layer backup"),
+        ):
+            DSAIndexerPoolHost.backup_from_device_all_layer(
+                dsa_empty, None, torch.tensor([0]), torch.tensor([1]), "direct"
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_layer_sharded_direct_page_first_direct_cuda_non_null_stream_roundtrip(
+        self,
+    ):
+        """Real CUDA round-trip on a non-null torch.cuda.Stream() for
+        LayerSplit MLA (2 owned layers in 3-layer padded host buffer) and DSA
+        Indexer under direct + page_first_direct."""
+        from sglang.srt.mem_cache.device_pool_info import (
+            IndexKeyBufferInfo,
+            IndexKeyLayout,
+            MLABufferInfo,
+        )
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        device = torch.device("cuda:0")
+        page_size = 64
+        num_pages = 8
+        num_tokens = num_pages * page_size
+        kv_lora_rank, qk_rope_head_dim = 512, 64
+        kv_cache_dim = kv_lora_rank + qk_rope_head_dim
+
+        # 1) MLA: 2 owned layers (9, 10) inside a 3-layer padded host buffer.
+        mla_dev_bufs = tuple(
+            torch.randint(
+                0,
+                255,
+                (num_tokens, 1, kv_cache_dim),
+                dtype=torch.uint8,
+                device=device,
+            )
+            for _ in range(2)
+        )
+        mla_expected = [b.clone() for b in mla_dev_bufs]
+        mla_info = MLABufferInfo(
+            buffers=mla_dev_bufs,
+            data_ptrs=torch.tensor(
+                [b.data_ptr() for b in mla_dev_bufs], dtype=torch.uint64, device=device
+            ),
+            layer_indices=(9, 10),
+            device_layer_num=11,
+            page_size=page_size,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            kv_cache_dim=kv_cache_dim,
+            dtype=torch.uint8,
+            device=device,
+        )
+        mla_host = MLATokenToKVPoolHost(
+            mla_info,
+            host_to_device_ratio=1.0,
+            host_size=0,
+            page_size=page_size,
+            layout="page_first_direct",
+            pin_memory=True,
+            device_capacity_tokens=num_tokens,
+            start_layer=0,
+            end_layer=11,
+            target_layer_num=3,
+            layer_shard_enabled=True,
+            host_token_capacity=num_tokens,
+        )
+        mla_host.kv_buffer.zero_()
+
+        # 2) DSA Indexer: 2 owned layers (9, 10), page_size=64, FP8+scale (8448 B/page).
+        dsa_page_bytes = IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES.page_bytes(page_size)
+        dsa_dev_bufs = tuple(
+            torch.randint(
+                0, 255, (num_pages, dsa_page_bytes), dtype=torch.uint8, device=device
+            )
+            for _ in range(2)
+        )
+        dsa_expected = [b.clone() for b in dsa_dev_bufs]
+        dsa_info = IndexKeyBufferInfo(
+            page_size=page_size,
+            buffers=dsa_dev_bufs,
+            compress_ratio=1,
+            key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+        )
+        dsa_host = DSAIndexerPoolHost(
+            dsa_info,
+            layer_mapping={9: 0, 10: 1},
+            target_device_layer_num=11,
+            num_host_pages=num_pages,
+            transfer_page_size=page_size,
+            layout="page_first_direct",
+            buffer_device="cuda:0",
+            dtype=torch.uint8,
+            layer_sharded=True,
+            pin_memory=True,
+        )
+
+        # Page-aligned token indices for pages 2 and 5 -> host pages 1 and 4.
+        dev_indices = torch.cat(
+            [
+                torch.arange(2 * page_size, 3 * page_size, dtype=torch.int64),
+                torch.arange(5 * page_size, 6 * page_size, dtype=torch.int64),
+            ]
+        )
+        host_indices = torch.cat(
+            [
+                torch.arange(1 * page_size, 2 * page_size, dtype=torch.int64),
+                torch.arange(4 * page_size, 5 * page_size, dtype=torch.int64),
+            ]
+        )
+
+        # Must run on a non-null stream on CUDA 13 (matches production L2TransferEngine).
+        stream = torch.cuda.Stream(device=device)
+        try:
+            with torch.cuda.stream(stream):
+                mla_host.backup_from_device_all_layer(
+                    None, host_indices, dev_indices, "direct"
+                )
+                dsa_host.backup_from_device_all_layer(
+                    None, host_indices, dev_indices, "direct"
+                )
+            stream.synchronize()
+
+            for buf in mla_dev_bufs:
+                buf.zero_()
+            for buf in dsa_dev_bufs:
+                buf.zero_()
+            torch.cuda.synchronize(device)
+
+            with torch.cuda.stream(stream):
+                for lid in (9, 10):
+                    mla_host.load_to_device_per_layer(
+                        None, host_indices, dev_indices, lid, "direct"
+                    )
+                    dsa_host.load_to_device_per_layer(
+                        None, host_indices, dev_indices, lid, "direct"
+                    )
+            stream.synchronize()
+
+            for idx in range(2):
+                self.assertTrue(
+                    torch.equal(mla_dev_bufs[idx][dev_indices], mla_expected[idx][dev_indices])
+                )
+                self.assertTrue(
+                    torch.equal(
+                        dsa_dev_bufs[idx][torch.tensor([2, 5])],
+                        dsa_expected[idx][torch.tensor([2, 5])],
+                    )
+                )
+            # Padded 3rd host layer slot must remain untouched.
+            self.assertTrue(torch.all(mla_host.kv_buffer[:, 2] == 0))
+        finally:
+            mla_host.destroy()
+            dsa_host.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

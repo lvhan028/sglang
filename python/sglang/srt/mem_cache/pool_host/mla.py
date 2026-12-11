@@ -968,6 +968,49 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         return False
 
+    @staticmethod
+    def _can_use_layer_sharded_all_layer_backup(pool, io_backend: str) -> bool:
+        if not (
+            (io_backend == "kernel" and pool.layout == "page_first")
+            or (io_backend == "direct" and pool.layout == "page_first_direct")
+        ):
+            return False
+        if io_backend == "direct":
+            num_buffers = len(pool.device_kv_buffers)
+        else:
+            num_buffers = (
+                0 if pool.device_data_ptrs is None else len(pool.device_data_ptrs)
+            )
+        if num_buffers == 0 or num_buffers > pool.layer_num:
+            return False
+
+        # All-layer LF->PF kernels assume device buffers [0..N-1] land
+        # contiguously at host layers [0..N-1].  Under asymmetric CP layer
+        # sharding (e.g., 2 owned target layers in a 3-layer padded host
+        # buffer), adding MTP draft layers places draft rows at
+        # `target_layer_num + i`, leaving a padding gap after target layers.
+        draft_layer_num = getattr(pool, "_draft_layer_num", 0)
+        target_indices = getattr(pool, "_target_layer_indices", None)
+        if draft_layer_num > 0:
+            if target_indices is None:
+                return False
+            if len(target_indices) != getattr(pool, "target_layer_num", pool.layer_num):
+                return False
+        host_by_ctrl = getattr(pool, "_host_layer_by_controller", None)
+        if host_by_ctrl is not None and target_indices is not None:
+            device_layer_num = getattr(pool, "_device_layer_num", 0)
+            ordered_slots = (
+                *target_indices,
+                *range(device_layer_num, device_layer_num + draft_layer_num),
+            )
+            if len(ordered_slots) != num_buffers:
+                return False
+            if [host_by_ctrl.get(s) for s in ordered_slots] != list(
+                range(num_buffers)
+            ):
+                return False
+        return True
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
@@ -978,7 +1021,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         device_indices = maybe_dcp_kernel_indices(
             device_indices, self.dcp_size, self.dcp_rank
         )
-        if self._layer_shard_enabled:
+        if self._layer_shard_enabled and not (
+            MLATokenToKVPoolHost._can_use_layer_sharded_all_layer_backup(
+                self, io_backend
+            )
+        ):
             for layer_id in self._target_layer_indices:
                 self._backup_from_device_per_layer(
                     host_indices, device_indices, layer_id, io_backend
@@ -1039,7 +1086,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     # `layout_dim` apart, which the all-layer kernel can step.
                     jit_transfer_hicache_all_layer_mla(
                         page_size=self.page_size,
-                        ptr_dst=self.data_ptrs,
+                        ptr_dst=self.data_ptrs[: len(device_data_ptrs)],
                         indices_dst=host_indices,
                         ptr_src=device_data_ptrs,
                         indices_src=device_indices,
@@ -1056,7 +1103,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         dst_indices=host_indices,
                         item_size=self.token_stride_size,
                         dst_layout_dim=self.layout_dim,
-                        num_layers=self.layer_num,
+                        num_layers=len(device_data_ptrs),
                     )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_all_layer_mla_staged_lf_page_unified(

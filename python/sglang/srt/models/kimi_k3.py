@@ -483,12 +483,14 @@ def _k3_reduce_scatter_add(hidden_states, residual, forward_batch):
     return k3_sp_collective.reduce_scatter_res(hidden_states, residual)
 
 
-def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
-    """Under SP-MoE, write o_proj's TP-partial output into K3's persistent
-    symmetric buffer whenever K3's tuned reduce-scatter for that row count
-    reads through it (the bank's FFN read); otherwise the stage boundary
-    reduce-scatters it from regular memory."""
-    if k3_sp_collective.enabled():
+def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> bool:
+    """Under SP-MoE or CP-TP KDA, write o_proj's TP-partial output into K3's
+    persistent symmetric buffer whenever K3's tuned reduce-scatter for that row
+    count reads through it; otherwise the stage boundary reduce-scatters it from
+    regular memory."""
+    if (
+        k3_sp_collective.enabled() or k3_sp_collective.cp_enabled()
+    ) and _o_proj_takes_output(o_proj):
         # The table selects NVLS pull RS for larger token buckets.
         # Only those o_proj outputs come from the persistent symmetric
         # buffer; small push RS keeps the regular graph allocator.
@@ -510,6 +512,8 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
             return _sp_inner_o_proj_forward(x, *args, **kwargs)
 
         o_proj.forward = _sp_o_proj_forward
+        return True
+    return False
 
 
 def _k3_symm_o_proj_out(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
@@ -1294,6 +1298,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
 
     def _gather_shared_expert_inputs(self, hidden_states: torch.Tensor) -> torch.Tensor:
         group = self._shared_experts_tp_group
+        gathered = k3_sp_collective.group_all_gather(group, hidden_states.contiguous())
+        if gathered is not None:
+            return gathered
         # The attention DP buffer spans the entire attention-TP replica.
         # Size this buffer from the subgroup's actual token shards instead.
         with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
@@ -1306,6 +1313,11 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
     def _reduce_scatter_shared_experts(
         self, shared_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
+        scattered = k3_sp_collective.group_reduce_scatter(
+            self._shared_experts_tp_group, shared_output, allow_pull=False
+        )
+        if scattered is not None:
+            return scattered
         output = torch.empty_like(hidden_states)
         self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
         return output
@@ -2207,8 +2219,9 @@ class KimiK3DeltaAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_ready = False
         self._kda_hip_fused_decode_ready = False
-        if sp_moe:
-            _route_sp_o_proj_output(self.o_proj)
+        self._sp_o_proj_routed = False
+        if sp_moe or (self.head_group == "tp" and k3_sp_collective.cp_enabled()):
+            self._sp_o_proj_routed = _route_sp_o_proj_output(self.o_proj)
         self._kda_dwdp = kda_dwdp is not None and kda_dwdp.kda is not None
         if self._kda_dwdp:
             if not self.use_full_rank_gate or self.head_group != "attn_tp":
@@ -2659,7 +2672,25 @@ class KimiK3DeltaAttention(nn.Module):
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
         # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise.
+        # narrower than its output; o_proj is row-wise. When K3's CP collective
+        # consumes sequence-ordered rows directly, skip the reorder and let
+        # o_proj write sequence-ordered rows into its symmetric output buffer.
+        if (
+            is_interleave_extend(forward_batch)
+            and forward_batch.attn_cp_metadata.gather_index is None
+            and core_attn_out.shape[0] == gathered_rows
+            and self.head_group == "tp"
+            and not self.all_reduce_fusion
+            and k3_sp_collective.can_cp_reduce_scatter(
+                gathered_rows,
+                core_attn_out.device,
+                core_attn_out.dtype,
+                self.hidden_size,
+                allow_pull=self._sp_o_proj_routed,
+            )
+        ):
+            forward_batch._cp_o_proj_in_sequence_order = True
+            return core_attn_out
         return cp_sequence_to_interleave_order(
             core_attn_out, forward_batch, gathered_rows
         )
@@ -3322,9 +3353,16 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         if self._kda_dwdp is not None:
             self._kda_dwdp.on_layer_start(self.layer_idx)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture_gathered=capture_gathered
-        )
+        prefer_seq_ag = not self._is_full_attention_layer and capture_gathered is None
+        if prefer_seq_ag:
+            forward_batch._cp_gather_prefer_sequence_order = True
+        try:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture_gathered=capture_gathered
+            )
+        finally:
+            if prefer_seq_ag:
+                forward_batch._cp_gather_prefer_sequence_order = False
         if zero_sm_prefetch_before_self_attn_id is not None:
             maybe_prefetch_next_full_attention_kv_zero_sm(
                 forward_batch, zero_sm_prefetch_before_self_attn_id

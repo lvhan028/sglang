@@ -37,9 +37,16 @@ _ATTN_RES_AG = "sp_attn_res_ag"  # ... and of its attention-residual fusion
 
 
 class _State:
-    def __init__(self, group: GroupCoordinator, lease: WorkspaceLease):
+    def __init__(
+        self,
+        group: GroupCoordinator,
+        lease: WorkspaceLease,
+        *,
+        mode: str = "attn_tp",
+    ):
         self.group = group
         self.lease = lease
+        self.mode = mode
 
     @property
     def push_slot_bytes(self) -> int:
@@ -49,6 +56,19 @@ class _State:
 _STATE: Optional[_State] = None
 _INITIALIZED = False
 _O_PROJ_RESULT_BUFFERS: dict[int, torch.Tensor] = {}
+
+
+def _select_group() -> tuple[GroupCoordinator, str]:
+    parallel = get_parallel()
+    group = parallel.attn_tp_group
+    if (
+        group.world_size == 1
+        and getattr(parallel, "enable_cp_tp_group_sharing", False)
+        and getattr(parallel, "attn_cp_group", None) is not None
+        and parallel.attn_cp_group.world_size in _SUPPORTED_WORLD_SIZES
+    ):
+        return parallel.attn_cp_group, "attn_cp"
+    return group, "attn_tp"
 
 
 def _init_state() -> Optional[_State]:
@@ -69,7 +89,7 @@ def _init_state() -> Optional[_State]:
     from sglang.srt.utils.device import get_device_sm
 
     a2a = get_exec().moe.moe_a2a_backend
-    group = get_parallel().attn_tp_group
+    group, mode = _select_group()
     device_sm = get_device_sm()
     lease = None
     if (
@@ -87,11 +107,14 @@ def _init_state() -> Optional[_State]:
     has_multicast = lease is not None and lease.has_multicast
     if not has_multicast:
         message = (
-            "K3 SP collective requires SM100/SM103, TP4/TP8/TP16, "
-            "MegaMoE/DeepEP, and a multicast symmetric workspace; using NCCL "
-            "(sm=%s, world_size=%s, a2a=%s, workspace=%s, has_multicast=%s)."
+            "K3 SP collective requires SM100/SM103, TP4/TP8/TP16 (or CP-TP "
+            "group sharing over CP4/CP8/CP16), MegaMoE/DeepEP, and a multicast "
+            "symmetric workspace; using NCCL "
+            "(sm=%s, mode=%s, world_size=%s, a2a=%s, workspace=%s, "
+            "has_multicast=%s)."
             % (
                 device_sm,
+                mode,
                 group.world_size,
                 a2a,
                 lease is not None,
@@ -121,19 +144,26 @@ def _init_state() -> Optional[_State]:
         return None
 
     sp_collective.register_comm(lease.get_communicator, world_size=lease.world_size)
-    attn_res_collective.register_comm(
-        lease.get_communicator, world_size=lease.world_size
-    )
-    _STATE = _State(group, lease)
-    logger.info(
-        "K3 SP collective enabled (TP%d, fused RS residual + AG)",
-        group.world_size,
-    )
-    if envs.SGLANG_K3_SP_ATTN_RES.get():
-        logger.info(
-            "K3 SP attention-residual carry enabled "
-            "(local agg/bank write + normalized AG)"
+    if mode == "attn_tp":
+        attn_res_collective.register_comm(
+            lease.get_communicator, world_size=lease.world_size
         )
+    _STATE = _State(group, lease, mode=mode)
+    if mode == "attn_cp":
+        logger.info(
+            "K3 SP collective enabled (CP%d, KDA / shared-expert AG + RS)",
+            group.world_size,
+        )
+    else:
+        logger.info(
+            "K3 SP collective enabled (TP%d, fused RS residual + AG)",
+            group.world_size,
+        )
+        if envs.SGLANG_K3_SP_ATTN_RES.get():
+            logger.info(
+                "K3 SP attention-residual carry enabled "
+                "(local agg/bank write + normalized AG)"
+            )
     _create_sp_symm_buffers(_STATE)
     return _STATE
 
@@ -142,14 +172,43 @@ def _create_sp_symm_buffers(state: _State) -> None:
     # Rendezvous (a collective) runs here on every rank, not on a buffer's first
     # use inside a forward or CUDA graph capture.
     names = [_O_PROJ, _ALL_GATHER]
-    if envs.SGLANG_K3_SP_ATTN_RES.get():
+    if state.mode == "attn_tp" and envs.SGLANG_K3_SP_ATTN_RES.get():
         names.append(_ATTN_RES_AG)
     for name in names:
         _symm_buffer(state, name, 1, _HIDDEN_SIZE, torch.bfloat16)
 
 
 def enabled() -> bool:
-    return _init_state() is not None
+    """Whether K3 SP collective is enabled for attention-TP SP-MoE stages."""
+    state = _init_state()
+    return state is not None and state.mode == "attn_tp"
+
+
+def cp_enabled() -> bool:
+    """Whether K3 SP collective is enabled for CP-TP shared interleave stages."""
+    state = _init_state()
+    return state is not None and state.mode == "attn_cp"
+
+
+def _active_cp_state() -> Optional[_State]:
+    """Return initialized CP state without triggering lazy init for non-K3 models."""
+    if _STATE is not None and _STATE.mode == "attn_cp":
+        return _STATE
+    return None
+
+
+def _fits_symm_buffer(rows: int) -> bool:
+    max_rows = k3_ar_fusion._max_buffer_rows()
+    return 0 < rows <= max_rows
+
+
+def _same_group(group: GroupCoordinator, state_group: GroupCoordinator) -> bool:
+    if group is state_group:
+        return True
+    return (
+        group.world_size == state_group.world_size
+        and list(group.ranks) == list(state_group.ranks)
+    )
 
 
 def _symm_buffer(
@@ -166,7 +225,7 @@ def requires_symmetric_rs(
 ) -> bool:
     """Whether standalone or fused RS reads o_proj through its NVLS alias."""
     state = _init_state()
-    if state is None:
+    if state is None or not _fits_symm_buffer(num_tokens):
         return False
     from sglang.kernels.ops.communication import sp_collective
 
@@ -181,7 +240,7 @@ def requires_symmetric_rs(
     )
     if dispatch is not None and dispatch.strategy == "pull":
         return True
-    if not envs.SGLANG_K3_SP_ATTN_RES.get():
+    if state.mode != "attn_tp" or not envs.SGLANG_K3_SP_ATTN_RES.get():
         return False
     fusion = sp_collective.get_fusion_dispatch(
         "reduce_scatter_attn_res",
@@ -257,13 +316,20 @@ def _eligible(
     return True
 
 
-def reduce_scatter_res(
-    tensor: torch.Tensor, residual: Optional[torch.Tensor]
+def _reduce_scatter_with_state(
+    state: _State,
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    *,
+    allow_pull: bool = True,
+    interleaved: bool = False,
 ) -> Optional[torch.Tensor]:
-    """Return a fused local shard, or None when the NCCL fallback should run."""
-    state = _init_state()
-    if state is None or not _eligible(state, tensor, residual):
+    if not _eligible(state, tensor, residual):
         return None
+    if interleaved and residual is not None:
+        local_shape = (tensor.shape[0] // state.group.world_size, tensor.shape[1])
+        if residual.shape != local_shape:
+            return None
     from sglang.kernels.ops.communication import sp_collective
 
     dispatch = sp_collective.get_dispatch(
@@ -289,8 +355,11 @@ def reduce_scatter_res(
             output,
             residual,
             tuning=dispatch.tuning,
+            interleaved=interleaved,
         )
     if dispatch.strategy == "pull":
+        if not allow_pull or not _fits_symm_buffer(tensor.shape[0]):
+            return None
         tensor, input_mc_ptr = _resolve_symmetric_o_proj_input(tensor)
         if input_mc_ptr == 0:
             logger.warning("K3 pull RS input is not symmetric; using NCCL.")
@@ -302,8 +371,83 @@ def reduce_scatter_res(
             residual,
             input_mc_ptr=input_mc_ptr,
             tuning=dispatch.tuning,
+            interleaved=interleaved,
         )
     raise AssertionError(f"unknown K3 reduce-scatter strategy: {dispatch.strategy}")
+
+
+def reduce_scatter_res(
+    tensor: torch.Tensor, residual: Optional[torch.Tensor]
+) -> Optional[torch.Tensor]:
+    """Return a fused local shard, or None when the NCCL fallback should run."""
+    state = _init_state()
+    if state is None or state.mode != "attn_tp":
+        return None
+    return _reduce_scatter_with_state(state, tensor, residual, allow_pull=True)
+
+
+def can_cp_reduce_scatter(
+    num_tokens: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden_size: int = _HIDDEN_SIZE,
+    *,
+    allow_pull: bool = True,
+) -> bool:
+    """Whether K3's initialized CP collective handles a reduce-scatter of this shape."""
+    state = _active_cp_state()
+    if (
+        state is None
+        or dtype != torch.bfloat16
+        or hidden_size != _HIDDEN_SIZE
+        or num_tokens <= 0
+        or num_tokens % state.group.world_size != 0
+    ):
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    dispatch = sp_collective.get_dispatch(
+        "reduce_scatter",
+        state.group.world_size,
+        hidden_size,
+        num_tokens,
+        device,
+        element_size=2,
+        max_push_size=state.push_slot_bytes,
+    )
+    if dispatch is None:
+        return False
+    if dispatch.strategy == "pull":
+        return allow_pull and _fits_symm_buffer(num_tokens)
+    return dispatch.strategy == "push"
+
+
+def cp_reduce_scatter(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    interleaved: bool = False,
+) -> Optional[torch.Tensor]:
+    """CP-TP interleave reduce-scatter over K3's initialized CP collective."""
+    state = _active_cp_state()
+    if state is None:
+        return None
+    return _reduce_scatter_with_state(
+        state, tensor, residual, allow_pull=True, interleaved=interleaved
+    )
+
+
+def group_reduce_scatter(
+    group: GroupCoordinator,
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    allow_pull: bool = False,
+) -> Optional[torch.Tensor]:
+    """Reduce-scatter over ``group`` when it matches K3's initialized SP group."""
+    if _STATE is None or not _same_group(group, _STATE.group):
+        return None
+    return _reduce_scatter_with_state(_STATE, tensor, residual, allow_pull=allow_pull)
 
 
 def reduce_scatter_attn_res(
@@ -319,8 +463,10 @@ def reduce_scatter_attn_res(
     state = _init_state()
     if (
         state is None
+        or state.mode != "attn_tp"
         or not envs.SGLANG_K3_SP_ATTN_RES.get()
         or not _eligible(state, tensor, residual)
+        or not _fits_symm_buffer(tensor.shape[0])
     ):
         return None
     local_tokens = tensor.shape[0] // state.group.world_size
@@ -369,11 +515,9 @@ def reduce_scatter_attn_res(
     return normed, prefix
 
 
-def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
-    """Return the reassembled full batch, or None for the NCCL fallback."""
-    state = _init_state()
-    if state is None:
-        return None
+def _all_gather_with_state(
+    state: _State, tensor: torch.Tensor, *, interleaved: bool = False
+) -> Optional[torch.Tensor]:
     global_tokens = tensor.shape[0] * state.group.world_size
     if (
         tensor.dtype != torch.bfloat16
@@ -404,8 +548,11 @@ def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
             tensor,
             output,
             tuning=dispatch.tuning,
+            interleaved=interleaved,
         )
     if dispatch.strategy == "direct":
+        if not _fits_symm_buffer(global_tokens):
+            return None
         output = _symm_buffer(
             state, _ALL_GATHER, global_tokens, tensor.shape[1], tensor.dtype
         )
@@ -415,8 +562,36 @@ def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
             output,
             output_mc_ptr=k3_ar_fusion.get_mc_ptr(output),
             tuning=dispatch.tuning,
+            interleaved=interleaved,
         )
     raise AssertionError(f"unknown K3 all-gather strategy: {dispatch.strategy}")
+
+
+def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return the reassembled full batch, or None for the NCCL fallback."""
+    state = _init_state()
+    if state is None or state.mode != "attn_tp":
+        return None
+    return _all_gather_with_state(state, tensor)
+
+
+def cp_all_gather(
+    tensor: torch.Tensor, *, interleaved: bool = False
+) -> Optional[torch.Tensor]:
+    """CP-TP interleave all-gather over K3's initialized CP collective."""
+    state = _active_cp_state()
+    if state is None:
+        return None
+    return _all_gather_with_state(state, tensor, interleaved=interleaved)
+
+
+def group_all_gather(
+    group: GroupCoordinator, tensor: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """All-gather over ``group`` when it matches K3's initialized SP group."""
+    if _STATE is None or not _same_group(group, _STATE.group):
+        return None
+    return _all_gather_with_state(_STATE, tensor)
 
 
 def attn_res_all_gather(
@@ -433,6 +608,7 @@ def attn_res_all_gather(
     state = _init_state()
     if (
         state is None
+        or state.mode != "attn_tp"
         or not envs.SGLANG_K3_SP_ATTN_RES.get()
         or prefix.dtype != torch.bfloat16
         or not prefix.is_contiguous()
@@ -450,6 +626,8 @@ def attn_res_all_gather(
     from sglang.kernels.ops.communication import attn_res_collective, sp_collective
 
     global_tokens = prefix.shape[0] * state.group.world_size
+    if not _fits_symm_buffer(global_tokens):
+        return None
     dispatch = sp_collective.get_fusion_dispatch(
         "attn_res_all_gather",
         state.group.world_size,

@@ -478,7 +478,19 @@ def _select_entry_step(
         ):
             raise NotImplementedError(f"{produced=} {residual=} {need=}")
         else:
-            move = cp_moves.reduce_scatter if owes is not None else cp_moves.take_back
+            fuse_residual = (
+                owes is not None
+                and is_plain_add
+                and not need.read.is_plain_norm
+                and cp_moves.reduce_scatter is attn_cp_reduce_scatter_output
+            )
+            move = (
+                partial(attn_cp_reduce_scatter_output, fuse_residual=True)
+                if fuse_residual
+                else (
+                    cp_moves.reduce_scatter if owes is not None else cp_moves.take_back
+                )
+            )
         local = msgspec.structs.replace(
             produced,
             layout=residual_to,

@@ -47,6 +47,7 @@ struct Params {
   uint32_t rank;
   uint32_t local_vecs;
   uint32_t residual_is_local;
+  uint32_t row_vecs;
 };
 
 /// The 16 B staging vector, viewed as the 4 u32 words the lamport marker
@@ -62,7 +63,8 @@ SGL_DEVICE Vec empty_vec() {
 
 /// kPushed: the producer already wrote its rows into every owner's slot (a fused producer such as the MoE finalize
 /// with `push` set), so only the polling reduction runs.
-template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL, bool kPushed = false>
+/// kInterleaved: input rows are in sequence order [t0, t1, ...] rather than rank-major; row `r * W + k` belongs to rank `k`.
+template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL, bool kPushed = false, bool kInterleaved = false>
 __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
 
@@ -75,13 +77,38 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
   const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
 
   // Each vector goes only to the rank that owns its row shard.
-  for (uint32_t vid = tid; !kPushed && vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t dst_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - dst_rank * params.local_vecs;
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
-    device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
+  if constexpr (!kPushed) {
+    if constexpr (kInterleaved) {
+      const uint32_t row_vecs = params.row_vecs;
+      uint32_t global_row = tid / row_vecs;
+      uint32_t col = tid - global_row * row_vecs;
+      const uint32_t step_rows = num_threads / row_vecs;
+      const uint32_t step_cols = num_threads - step_rows * row_vecs;
+      for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
+        const uint32_t local_row = global_row / kWorldSize;
+        const uint32_t dst_rank = global_row - local_row * kWorldSize;
+        const uint32_t local_vid = local_row * row_vecs + col;
+        vec_t vec;
+        device::ptx::ld_global_16B(vec, params.input, vid);
+        Lamport::clear_pos_zero(vec.data());
+        device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
+        global_row += step_rows;
+        col += step_cols;
+        if (col >= row_vecs) {
+          col -= row_vecs;
+          ++global_row;
+        }
+      }
+    } else {
+      for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
+        const uint32_t dst_rank = vid / params.local_vecs;
+        const uint32_t local_vid = vid - dst_rank * params.local_vecs;
+        vec_t vec;
+        device::ptx::ld_global_16B(vec, params.input, vid);
+        Lamport::clear_pos_zero(vec.data());
+        device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
+      }
+    }
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -116,7 +143,7 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
   if (threadIdx.x == 0) params.counter->commit();
 }
 
-template <uint32_t kWorldSize, bool kUsePDL>
+template <uint32_t kWorldSize, bool kUsePDL, bool kInterleaved = false>
 __global__ void all_gather_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
 
@@ -148,7 +175,15 @@ __global__ void all_gather_kernel(const __grid_constant__ Params params) {
     do {
       device::ptx::ld_relaxed_16B(vec, src, local_vid);
     } while (Lamport::has_pos_zero(vec.data()));
-    device::ptx::st_global_16B(vec, params.output, vid);
+    if constexpr (kInterleaved) {
+      const uint32_t row_vecs = params.row_vecs;
+      const uint32_t local_row = local_vid / row_vecs;
+      const uint32_t col = local_vid - local_row * row_vecs;
+      const int64_t out_vid = (int64_t{local_row} * kWorldSize + src_rank) * row_vecs + col;
+      device::ptx::st_global_16B(vec, params.output, out_vid);
+    } else {
+      device::ptx::st_global_16B(vec, params.output, vid);
+    }
     device::ptx::st_global_16B(zero, src, local_vid);
   }
 
@@ -392,7 +427,7 @@ __launch_bounds__(kUnrolledThreads, 1) void reduce_scatter_res_unrolled_kernel(c
 
 #endif  // USE_ROCM
 
-template <uint32_t kWorldSize, bool kUsePDL>
+template <uint32_t kWorldSize, bool kUsePDL, bool kInterleaved = false>
 __global__ void all_gather_direct_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
 
@@ -403,11 +438,31 @@ __global__ void all_gather_direct_kernel(const __grid_constant__ Params params) 
 
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t step = gridDim.x * blockDim.x;
-  const uint32_t dst_bias = params.rank * params.local_vecs;
-  for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    device::ptx::st_multimem_16B(vec, params.output_mc, dst_bias + vid);
+  if constexpr (kInterleaved) {
+    const uint32_t row_vecs = params.row_vecs;
+    uint32_t row = tid / row_vecs;
+    uint32_t col = tid - row * row_vecs;
+    const uint32_t step_rows = step / row_vecs;
+    const uint32_t step_cols = step - step_rows * row_vecs;
+    for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
+      vec_t vec;
+      device::ptx::ld_global_16B(vec, params.input, vid);
+      const int64_t dst_vid = (int64_t{row} * kWorldSize + params.rank) * row_vecs + col;
+      device::ptx::st_multimem_16B(vec, params.output_mc, dst_vid);
+      row += step_rows;
+      col += step_cols;
+      if (col >= row_vecs) {
+        col -= row_vecs;
+        ++row;
+      }
+    }
+  } else {
+    const int64_t dst_bias = int64_t{params.rank} * params.local_vecs;
+    for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
+      vec_t vec;
+      device::ptx::ld_global_16B(vec, params.input, vid);
+      device::ptx::st_multimem_16B(vec, params.output_mc, dst_bias + vid);
+    }
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -418,7 +473,7 @@ __global__ void all_gather_direct_kernel(const __grid_constant__ Params params) 
 // NVLS pull variant: o_proj writes its TP-partial result into multicast-bound
 // symmetric memory. Each rank reduces only its owned row shard directly from
 // the multicast alias, so no staging or second broadcast is needed.
-template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL>
+template <uint32_t kWorldSize, bool kHasResidual, bool kUsePDL, bool kInterleaved = false>
 __global__ void reduce_scatter_pull_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
   using SumOp = device::ReductionTrait<device::ReductionOp::SUM, bf16x2_t>;
@@ -430,21 +485,51 @@ __global__ void reduce_scatter_pull_kernel(const __grid_constant__ Params params
 
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t step = gridDim.x * blockDim.x;
-  const auto* input_mc = params.input_mc + params.rank * params.local_vecs * 16;
   const auto* residual =
-      kHasResidual ? params.residual + (params.residual_is_local ? 0 : params.rank * params.local_vecs * 16) : nullptr;
-  for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
-    vec_t vec;
-    device::ptx::ld_multimem_16B(vec, input_mc, vid);
-    if constexpr (kHasResidual) {
-      vec_t res;
-      device::ptx::ld_global_16B(res, residual, vid);
+      kHasResidual
+          ? params.residual + (params.residual_is_local ? 0 : int64_t{params.rank} * params.local_vecs * 16)
+          : nullptr;
+  if constexpr (kInterleaved) {
+    const uint32_t row_vecs = params.row_vecs;
+    uint32_t row = tid / row_vecs;
+    uint32_t col = tid - row * row_vecs;
+    const uint32_t step_rows = step / row_vecs;
+    const uint32_t step_cols = step - step_rows * row_vecs;
+    for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
+      vec_t vec;
+      const int64_t src_vid = (int64_t{row} * kWorldSize + params.rank) * row_vecs + col;
+      device::ptx::ld_multimem_16B(vec, params.input_mc, src_vid);
+      if constexpr (kHasResidual) {
+        vec_t res;
+        device::ptx::ld_global_16B(res, residual, vid);
 #pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        vec[j] = SumOp::reduce(vec[j], res[j]);
+        for (uint32_t j = 0; j < 4; ++j) {
+          vec[j] = SumOp::reduce(vec[j], res[j]);
+        }
+      }
+      device::ptx::st_global_16B(vec, params.output, vid);
+      row += step_rows;
+      col += step_cols;
+      if (col >= row_vecs) {
+        col -= row_vecs;
+        ++row;
       }
     }
-    device::ptx::st_global_16B(vec, params.output, vid);
+  } else {
+    const auto* input_mc = params.input_mc + int64_t{params.rank} * params.local_vecs * 16;
+    for (uint32_t vid = tid; vid < params.local_vecs; vid += step) {
+      vec_t vec;
+      device::ptx::ld_multimem_16B(vec, input_mc, vid);
+      if constexpr (kHasResidual) {
+        vec_t res;
+        device::ptx::ld_global_16B(res, residual, vid);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          vec[j] = SumOp::reduce(vec[j], res[j]);
+        }
+      }
+      device::ptx::st_global_16B(vec, params.output, vid);
+    }
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -503,7 +588,17 @@ struct SPCollectiveKernel {
         .rank = comm.get_rank(),
         .local_vecs = static_cast<uint32_t>(local_elems.unwrap() * sizeof(bf16_t) / 16),
         .residual_is_local = static_cast<uint32_t>(residual_is_local),
+        .row_vecs = 0,
     };
+  }
+
+  static bool bind_interleaved(sp_collective::Params& params, int64_t row_vecs) {
+    CHECK_HOST(row_vecs >= 0) << "row_vecs must be non-negative";
+    if (row_vecs == 0) return false;
+    CHECK_HOST(params.local_vecs % static_cast<uint32_t>(row_vecs) == 0)
+        << "local shard vectors must be a multiple of row_vecs";
+    params.row_vecs = static_cast<uint32_t>(row_vecs);
+    return true;
   }
 
   static void bind_push(sp_collective::Params& params, const host::distributed::PushPlaneObj& push) {
@@ -541,13 +636,25 @@ struct SPCollectiveKernel {
       std::optional<TensorView> residual,
       bool residual_is_local,
       int64_t num_blocks,
-      int64_t block_size) {
+      int64_t block_size,
+      int64_t row_vecs) {
     const auto& push = ref.get()->get_push_obj();
     check_push_launch(num_blocks, block_size);
     auto params = make_params(*ref.get(), input, output, residual, residual_is_local);
     bind_push(params, push);
-    const auto kernel = residual.has_value() ? sp_collective::reduce_scatter_res_kernel<kWorldSize, true, kUsePDL>
-                                             : sp_collective::reduce_scatter_res_kernel<kWorldSize, false, kUsePDL>;
+    const bool interleaved = bind_interleaved(params, row_vecs);
+    if (interleaved) {
+      CHECK_HOST(!residual.has_value() || residual_is_local)
+          << "interleaved reduce-scatter requires a local residual";
+    }
+    const auto kernel =
+        interleaved
+            ? (residual.has_value()
+                   ? sp_collective::reduce_scatter_res_kernel<kWorldSize, true, kUsePDL, false, true>
+                   : sp_collective::reduce_scatter_res_kernel<kWorldSize, false, kUsePDL, false, true>)
+            : (residual.has_value()
+                   ? sp_collective::reduce_scatter_res_kernel<kWorldSize, true, kUsePDL, false, false>
+                   : sp_collective::reduce_scatter_res_kernel<kWorldSize, false, kUsePDL, false, false>);
     host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
   }
 
@@ -614,8 +721,13 @@ struct SPCollectiveKernel {
         .enable_pdl(kUsePDL)(sp_collective::reduce_scatter_res_kernel<kWorldSize, false, kUsePDL, true>, params);
   }
 
-  static void
-  all_gather(CommunicatorRef ref, TensorView input, TensorView output, int64_t num_blocks, int64_t block_size) {
+  static void all_gather(
+      CommunicatorRef ref,
+      TensorView input,
+      TensorView output,
+      int64_t num_blocks,
+      int64_t block_size,
+      int64_t row_vecs) {
     const auto& push = ref.get()->get_push_obj();
     check_push_launch(num_blocks, block_size);
     // Reuse the RS matcher by swapping input/output roles conceptually.
@@ -624,8 +736,10 @@ struct SPCollectiveKernel {
     CHECK_HOST(params.push_ws_mc != nullptr) << "all-gather requires a multicast-capable push plane";
     params.input = static_cast<const uint8_t*>(input.data_ptr());
     params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(sp_collective::all_gather_kernel<kWorldSize, kUsePDL>, params);
+    const bool interleaved = bind_interleaved(params, row_vecs);
+    const auto kernel = interleaved ? sp_collective::all_gather_kernel<kWorldSize, kUsePDL, true>
+                                    : sp_collective::all_gather_kernel<kWorldSize, kUsePDL, false>;
+    host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
   }
 
   static void
@@ -646,7 +760,8 @@ struct SPCollectiveKernel {
       TensorView output,
       int64_t output_mc_ptr,
       int64_t num_blocks,
-      int64_t block_size) {
+      int64_t block_size,
+      int64_t row_vecs) {
     const auto& pull = ref.get()->get_pull_obj();
     CHECK_HOST(output_mc_ptr != 0) << "direct all-gather needs symmetric output";
     check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
@@ -655,8 +770,10 @@ struct SPCollectiveKernel {
     params.input = static_cast<const uint8_t*>(input.data_ptr());
     params.output = static_cast<uint8_t*>(output.data_ptr());
     params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL>, params);
+    const bool interleaved = bind_interleaved(params, row_vecs);
+    const auto kernel = interleaved ? sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL, true>
+                                    : sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL, false>;
+    host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
   }
 
   static void reduce_scatter_pull(
@@ -667,15 +784,27 @@ struct SPCollectiveKernel {
       bool residual_is_local,
       int64_t input_mc_ptr,
       int64_t num_blocks,
-      int64_t block_size) {
+      int64_t block_size,
+      int64_t row_vecs) {
     const auto& pull = ref.get()->get_pull_obj();
     CHECK_HOST(input_mc_ptr != 0) << "pull RS needs symmetric input";
     check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
     auto params = make_params(*ref.get(), input, output, residual, residual_is_local);
     bind_pull(params, pull);
     params.input_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(input_mc_ptr));
-    const auto kernel = residual.has_value() ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL>
-                                             : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL>;
+    const bool interleaved = bind_interleaved(params, row_vecs);
+    if (interleaved) {
+      CHECK_HOST(!residual.has_value() || residual_is_local)
+          << "interleaved reduce-scatter requires a local residual";
+    }
+    const auto kernel =
+        interleaved
+            ? (residual.has_value()
+                   ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL, true>
+                   : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL, true>)
+            : (residual.has_value()
+                   ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL, false>
+                   : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL, false>);
     host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
   }
 };

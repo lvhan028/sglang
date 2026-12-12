@@ -194,6 +194,7 @@ def _reduce_scatter_res_op(
     residual_is_local: bool,
     num_blocks: int,
     block_size: int,
+    row_vecs: int = 0,
 ) -> None:
     _jit_module(world_size).reduce_scatter_res(
         _COMMS.get(world_size),
@@ -203,6 +204,7 @@ def _reduce_scatter_res_op(
         residual_is_local,
         num_blocks,
         block_size,
+        row_vecs,
     )
 
 
@@ -250,6 +252,7 @@ def _reduce_scatter_pull_op(
     input_mc_ptr: int,
     num_blocks: int,
     block_size: int,
+    row_vecs: int = 0,
 ) -> None:
     _jit_module(world_size).reduce_scatter_pull(
         _COMMS.get(world_size),
@@ -260,6 +263,7 @@ def _reduce_scatter_pull_op(
         input_mc_ptr,
         num_blocks,
         block_size,
+        row_vecs,
     )
 
 
@@ -270,6 +274,7 @@ def _all_gather_op(
     output: torch.Tensor,
     num_blocks: int,
     block_size: int,
+    row_vecs: int = 0,
 ) -> None:
     _jit_module(world_size).all_gather(
         _COMMS.get(world_size),
@@ -277,6 +282,7 @@ def _all_gather_op(
         output.view(-1),
         num_blocks,
         block_size,
+        row_vecs,
     )
 
 
@@ -305,6 +311,7 @@ def _all_gather_direct_op(
     output_mc_ptr: int,
     num_blocks: int,
     block_size: int,
+    row_vecs: int = 0,
 ) -> None:
     _jit_module(world_size).all_gather_direct(
         _COMMS.get(world_size),
@@ -313,7 +320,19 @@ def _all_gather_direct_op(
         output_mc_ptr,
         num_blocks,
         block_size,
+        row_vecs,
     )
+
+
+def _interleaved_row_vecs(tensor: torch.Tensor, interleaved: bool) -> int:
+    if not interleaved:
+        return 0
+    if tensor.ndim != 2:
+        raise ValueError(f"interleaved sp_collective expects 2D tensor, got {tensor.shape}")
+    row_bytes = tensor.shape[1] * tensor.element_size()
+    if row_bytes == 0 or row_bytes % 16 != 0:
+        raise ValueError(f"interleaved row bytes ({row_bytes}) must be a positive multiple of 16")
+    return row_bytes // 16
 
 
 def reduce_scatter_res(
@@ -323,6 +342,7 @@ def reduce_scatter_res(
     residual: Optional[torch.Tensor] = None,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    interleaved: bool = False,
 ) -> torch.Tensor:
     residual_is_local = residual is not None and residual.numel() == output.numel()
     _reduce_scatter_res_op(
@@ -333,6 +353,7 @@ def reduce_scatter_res(
         residual_is_local,
         tuning.num_blocks,
         tuning.block_size,
+        _interleaved_row_vecs(input, interleaved),
     )
     return output
 
@@ -383,6 +404,7 @@ def reduce_scatter_pull(
     *,
     input_mc_ptr: int,
     tuning: Tuning = DEFAULT_TUNING,
+    interleaved: bool = False,
 ) -> torch.Tensor:
     residual_is_local = residual is not None and residual.numel() == output.numel()
     _reduce_scatter_pull_op(
@@ -394,6 +416,7 @@ def reduce_scatter_pull(
         input_mc_ptr,
         tuning.num_blocks,
         tuning.block_size,
+        _interleaved_row_vecs(input, interleaved),
     )
     return output
 
@@ -404,6 +427,7 @@ def all_gather(
     output: torch.Tensor,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    interleaved: bool = False,
 ) -> torch.Tensor:
     _all_gather_op(
         world_size,
@@ -411,6 +435,7 @@ def all_gather(
         output,
         tuning.num_blocks,
         tuning.block_size,
+        _interleaved_row_vecs(input, interleaved),
     )
     return output
 
@@ -440,6 +465,7 @@ def all_gather_direct(
     *,
     output_mc_ptr: int,
     tuning: Tuning = DEFAULT_TUNING,
+    interleaved: bool = False,
 ) -> torch.Tensor:
     _all_gather_direct_op(
         world_size,
@@ -448,5 +474,6 @@ def all_gather_direct(
         output_mc_ptr,
         tuning.num_blocks,
         tuning.block_size,
+        _interleaved_row_vecs(input, interleaved),
     )
     return output

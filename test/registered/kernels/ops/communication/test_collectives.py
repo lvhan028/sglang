@@ -208,6 +208,124 @@ def test_sequence_parallel_collectives():
     torch.testing.assert_close(gather_output, expected_gather, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("local_tokens", [4, 256])
+@torch.inference_mode()
+def test_sp_collective_interleaved(local_tokens):
+    """Interleaved AG (push & direct) and interleaved RS (push & pull, with and
+    without local residual) match rank-major collectives + row interleave bit-for-bit."""
+    _require_sm100()
+    comm = _init_comm()
+    world_size = comm.world_size
+    rank = dist.get_rank()
+    global_tokens = world_size * local_tokens
+    generator = torch.Generator(device="cuda").manual_seed(70 + rank)
+
+    # 1. All-gather (push and direct): interleaved output equals rank-major transposed.
+    ag_in = torch.randn(
+        local_tokens,
+        _HIDDEN_SIZE,
+        generator=generator,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    ag_rank_major = torch.empty(
+        global_tokens, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    sp_collective.all_gather(world_size, ag_in, ag_rank_major, tuning=_SP_TUNING)
+    expected_ag = (
+        ag_rank_major.view(world_size, local_tokens, _HIDDEN_SIZE)
+        .transpose(0, 1)
+        .reshape(global_tokens, _HIDDEN_SIZE)
+        .contiguous()
+    )
+
+    ag_push_interleaved = torch.empty_like(expected_ag)
+    sp_collective.all_gather(
+        world_size, ag_in, ag_push_interleaved, tuning=_SP_TUNING, interleaved=True
+    )
+
+    ag_direct_interleaved, ag_handle, ag_mc = _symmetric_tensor(
+        (global_tokens, _HIDDEN_SIZE)
+    )
+    sp_collective.all_gather_direct(
+        world_size,
+        ag_in,
+        ag_direct_interleaved,
+        output_mc_ptr=ag_mc,
+        tuning=_SP_TUNING,
+        interleaved=True,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ag_push_interleaved, expected_ag, rtol=0, atol=0)
+    torch.testing.assert_close(ag_direct_interleaved, expected_ag, rtol=0, atol=0)
+    assert ag_handle is not None
+
+    # 2. Reduce-scatter (push and pull, with & without local residual):
+    # sequence-ordered input -> rank r owns rows r, r + W, r + 2W, ...
+    rs_seq_in = torch.randn(
+        global_tokens,
+        _HIDDEN_SIZE,
+        generator=generator,
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    rs_rank_major_in = (
+        rs_seq_in.view(local_tokens, world_size, _HIDDEN_SIZE)
+        .transpose(0, 1)
+        .reshape(global_tokens, _HIDDEN_SIZE)
+        .contiguous()
+    )
+    residual = torch.randn(
+        local_tokens,
+        _HIDDEN_SIZE,
+        generator=torch.Generator(device="cuda").manual_seed(91 + rank),
+        device=_device(),
+        dtype=torch.bfloat16,
+    )
+    rs_pull_rm_buf, h1, mc1 = _symmetric_tensor((global_tokens, _HIDDEN_SIZE))
+    rs_pull_seq_buf, h2, mc2 = _symmetric_tensor((global_tokens, _HIDDEN_SIZE))
+    rs_pull_rm_buf.copy_(rs_rank_major_in)
+    rs_pull_seq_buf.copy_(rs_seq_in)
+
+    for res in (None, residual):
+        # Push RS: exact match against rank-major push RS on transposed input.
+        ref_push = torch.empty(
+            local_tokens, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+        )
+        out_push = torch.empty_like(ref_push)
+        sp_collective.reduce_scatter_res(
+            world_size, rs_rank_major_in, ref_push, res, tuning=_SP_TUNING
+        )
+        sp_collective.reduce_scatter_res(
+            world_size, rs_seq_in, out_push, res, tuning=_SP_TUNING, interleaved=True
+        )
+
+        # Pull RS: exact match against rank-major pull RS on transposed input.
+        ref_pull = torch.empty_like(ref_push)
+        out_pull = torch.empty_like(ref_push)
+        sp_collective.reduce_scatter_pull(
+            world_size,
+            rs_pull_rm_buf,
+            ref_pull,
+            res,
+            input_mc_ptr=mc1,
+            tuning=_SP_TUNING,
+        )
+        sp_collective.reduce_scatter_pull(
+            world_size,
+            rs_pull_seq_buf,
+            out_pull,
+            res,
+            input_mc_ptr=mc2,
+            tuning=_SP_TUNING,
+            interleaved=True,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_push, ref_push, rtol=0, atol=0)
+        torch.testing.assert_close(out_pull, ref_pull, rtol=0, atol=0)
+    assert h1 is not None and h2 is not None
+
+
 @cache_once
 def _gemm_ag_operands():
     generator = torch.Generator().manual_seed(30)

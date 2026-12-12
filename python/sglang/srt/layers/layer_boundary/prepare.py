@@ -27,6 +27,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.layers.cp.interleave import (
     attn_cp_interleave_gather,
+    attn_cp_interleave_gather_sequence_order,
 )
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
@@ -581,6 +582,12 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    if getattr(forward_batch, "_cp_gather_prefer_sequence_order", False):
+        forward_batch._cp_gather_prefer_sequence_order = False
+        return (
+            attn_cp_interleave_gather_sequence_order(hidden_states, forward_batch),
+            residual,
+        )
     return attn_cp_interleave_gather(hidden_states), residual
 
 

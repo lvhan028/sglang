@@ -156,6 +156,11 @@ def attn_tp_reduce_scatter(
 
 def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
     """Sum rank-major output onto each rank's equal, padded interleave shard."""
+    from sglang.srt.layers.communication import k3_sp_collective
+
+    scattered = k3_sp_collective.cp_reduce_scatter(hidden_states)
+    if scattered is not None:
+        return scattered
     cp_size = get_parallel().attn_cp_size
     cp_rank = get_parallel().attn_cp_rank
     input_hidden_states = hidden_states
@@ -441,9 +446,37 @@ def attn_cp_reduce_scatter_output(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    *,
+    fuse_residual: bool = False,
 ):
-    """DSA and MLA CP: sum the FFN output over the attention-CP group and
-    keep this rank's shard."""
+    """DSA and MLA CP: sum the output over the attention-CP group and
+    keep this rank's shard, optionally fusing a plain local residual add
+    and/or consuming sequence-ordered rows directly via K3's SP collective."""
+    from sglang.srt.layers.communication import k3_sp_collective
+
+    interleaved = getattr(forward_batch, "_cp_o_proj_in_sequence_order", False)
+    if interleaved:
+        forward_batch._cp_o_proj_in_sequence_order = False
+
+    if fuse_residual and residual is not None:
+        scattered = k3_sp_collective.cp_reduce_scatter(
+            hidden_states, residual=residual, interleaved=interleaved
+        )
+        if scattered is not None:
+            return scattered, None
+
+    if interleaved:
+        scattered = k3_sp_collective.cp_reduce_scatter(
+            hidden_states, interleaved=True
+        )
+        if scattered is not None:
+            return scattered, residual
+        from sglang.srt.layers.cp.interleave import cp_sequence_to_interleave_order
+
+        hidden_states = cp_sequence_to_interleave_order(
+            hidden_states, forward_batch, hidden_states.shape[0]
+        )
+
     return attn_cp_interleave_reduce_scatter(hidden_states), residual
 
 

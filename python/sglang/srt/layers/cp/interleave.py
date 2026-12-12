@@ -60,6 +60,12 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     Size from the actual shard: the DP scratch length can already describe a
     shard when dense FFNs run over TP, and is not a CP collective's output size.
     """
+    from sglang.srt.layers.communication import k3_sp_collective
+
+    contiguous = hidden_states.contiguous()
+    gathered = k3_sp_collective.cp_all_gather(contiguous)
+    if gathered is not None:
+        return gathered
     parallel = get_parallel()
     with use_symmetric_memory(
         parallel.attn_cp_group, disabled=not is_allocation_symmetric()
@@ -67,8 +73,32 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
         gathered = hidden_states.new_empty(
             (hidden_states.shape[0] * parallel.attn_cp_size, *hidden_states.shape[1:])
         )
-    attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
+    attn_cp_all_gather_into_tensor(gathered, contiguous)
     return gathered
+
+
+def attn_cp_interleave_gather_sequence_order(
+    hidden_states: torch.Tensor, forward_batch
+) -> torch.Tensor:
+    """Gather interleave CP shards directly into sequence order via K3's SP
+    collective when eligible; otherwise fall back to rank-major gather and let
+    ``cp_interleave_to_sequence_order`` reorder."""
+    from sglang.srt.layers.communication import k3_sp_collective
+
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if (
+        is_interleave_extend(forward_batch)
+        and metadata is not None
+        and metadata.gather_index is None
+    ):
+        gathered = k3_sp_collective.cp_all_gather(
+            hidden_states.contiguous(), interleaved=True
+        )
+        if gathered is not None:
+            forward_batch._cp_gathered_in_sequence_order = True
+            return gathered
+    forward_batch._cp_gathered_in_sequence_order = False
+    return attn_cp_interleave_gather(hidden_states)
 
 
 @dataclass
@@ -106,6 +136,14 @@ def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     if not is_interleave_extend(forward_batch):
         return hidden_states
     metadata = forward_batch.attn_cp_metadata
+    if getattr(forward_batch, "_cp_gathered_in_sequence_order", False):
+        forward_batch._cp_gathered_in_sequence_order = False
+        num_tokens = (
+            metadata.graph_num_tokens
+            if metadata.graph_num_tokens is not None
+            else metadata.total_seq_lens
+        )
+        return hidden_states[:num_tokens]
     if metadata.gather_index is not None:
         return hidden_states.index_select(0, metadata.gather_index)
     size = get_parallel().attn_cp_size

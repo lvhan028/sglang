@@ -3021,16 +3021,16 @@ def _carries_bank_slices(config: KimiLinearConfig) -> bool:
 def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
     """Whether a layer's FFN writes the next stream itself: a latent MoE on
     this rank's rows adds the residual in its tail add and writes the next
-    stream itself; one gathered over attention DP returns its output to this
-    rank's tokens first."""
+    stream itself; one gathered over attention DP or attention CP returns its
+    output to this rank's tokens first."""
     return (
         config.attn_res_block_size is not None
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
-        and not (is_dp_attention_enabled() and not _uses_ep_a2a())
-        # A prefill-CP extend gathers the MoE input over attention CP, so
-        # its output rows are not this rank's residual rows.
-        and get_parallel().attn_cp_size == 1
+        and not (
+            (is_dp_attention_enabled() or get_parallel().attn_cp_size > 1)
+            and not _uses_ep_a2a()
+        )
     )
 
 

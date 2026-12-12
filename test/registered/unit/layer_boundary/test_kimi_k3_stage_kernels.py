@@ -17,6 +17,10 @@ from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.layer_boundary import BatchVariant, layer_stack
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.ops import attn_tp_gather_input, keep_output
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    PLAIN_ADD,
+    REPLACE_AT_EXIT,
+)
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
     AttnBankOutputRead,
@@ -268,6 +272,79 @@ class TestKimiK3BankOnShards(CustomTestCase):
                 ),
             ):
                 self.assertEqual(kimi_k3._carries_bank_slices(config), carries)
+
+
+class TestKimiK3LatentMoEWritesStreamUnderCP(CustomTestCase):
+    def test_ep_a2a_enables_writes_stream_under_attn_cp(self):
+        config = SimpleNamespace(**{**vars(CONFIG), "attn_res_block_size": 4})
+        cases = [
+            # (attn_cp_size, dp_attn, ep_a2a) -> expected
+            (1, False, False, True),
+            (1, True, False, False),
+            (1, True, True, True),
+            (4, False, False, False),
+            (4, False, True, True),
+            (4, True, False, False),
+            (4, True, True, True),
+        ]
+        for attn_cp_size, dp_attn, ep_a2a, expected in cases:
+            with (
+                self.subTest(
+                    attn_cp_size=attn_cp_size, dp_attn=dp_attn, ep_a2a=ep_a2a
+                ),
+                patch.object(
+                    kimi_k3,
+                    "get_parallel",
+                    lambda cp=attn_cp_size: SimpleNamespace(attn_cp_size=cp),
+                ),
+                patch.object(
+                    kimi_k3, "is_dp_attention_enabled", return_value=dp_attn
+                ),
+                patch.object(kimi_k3, "_uses_ep_a2a", return_value=ep_a2a),
+            ):
+                self.assertEqual(
+                    kimi_k3._latent_moe_writes_stream(config, layer_idx=1),
+                    expected,
+                )
+
+    def test_cp_ep_a2a_stages_bind_replace_at_exit_without_cp_gather(self):
+        config = SimpleNamespace(**{**vars(CONFIG), "attn_res_block_size": 4})
+        parallel = fixture.parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=4,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            pp_size=2,
+        )
+        for ep_a2a, expected_update in ((True, REPLACE_AT_EXIT), (False, PLAIN_ADD)):
+            with self.subTest(ep_a2a=ep_a2a):
+                bank = AttnBank()
+                layers = {
+                    idx: moe_layer(bank=True, sp_moe=False, all_reduce_fusion=False)
+                    for idx in (1, 2)
+                }
+                with (
+                    patch.object(k3_sp_collective, "enabled", return_value=False),
+                    patch.object(k3_ar_fusion, "enabled", return_value=False),
+                    patch.object(kimi_k3, "_shards_moe_rows", return_value=False),
+                    patch.object(kimi_k3, "_uses_ep_a2a", return_value=ep_a2a),
+                    patch.object(kimi_k3, "is_dp_attention_enabled", return_value=False),
+                    k3_planning(
+                        parallel,
+                        a2a=ep_a2a,
+                        boundary_reduction="ar",
+                    ),
+                ):
+                    with layer_stack():
+                        for idx, layer in layers.items():
+                            layer._declare_stages(config, idx, bank)
+
+                for variant in (BatchVariant.ORDINARY, BatchVariant.CONTEXT_PARALLEL):
+                    ffn = layers[1].ffn_boundary.plan.paths[variant]
+                    self.assertIs(ffn.output.update, expected_update)
+                    if ep_a2a:
+                        self.assertIs(ffn.output_move, keep_output)
 
 
 if __name__ == "__main__":

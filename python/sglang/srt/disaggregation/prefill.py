@@ -1121,6 +1121,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         logprob_pt = 0
         aborted_reqs: List[Req] = []
+        early_stream_reqs: List[Req] = []
+        pp_early_stream = get_parallel().pp_size > 1
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_hidden_states_cpu = None
@@ -1262,6 +1264,14 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
+                    if (
+                        pp_early_stream
+                        and not req.return_routed_experts
+                        and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+                        and not req.finished()
+                        and not req.finished_output
+                    ):
+                        early_stream_reqs.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1325,6 +1335,25 @@ class SchedulerDisaggregationPrefillMixin:
                 any(req.return_logprob for req in aborted_reqs),
             )
 
+        if early_stream_reqs:
+            # In PP > 1 disagg prefill, transfer-release consensus spans 2 full
+            # microbatch forward steps (~1.1s under 24k chunked prefill). Because
+            # PD routers await both prefill and decode HTTP responses while decode
+            # already blocks on all ranks' KV transfer completion, stream the
+            # prefill completion immediately after send_kv_chunk while keeping
+            # req.finished_reason unset until PP consensus retires the transfer.
+            for req in early_stream_reqs:
+                req.finished_reason = FINISH_LENGTH(length=0)
+            try:
+                self.output_streamer.stream_output(
+                    early_stream_reqs,
+                    any(req.return_logprob for req in early_stream_reqs),
+                )
+            finally:
+                for req in early_stream_reqs:
+                    req.finished_reason = None
+                    req.finished_len = None
+
         can_run_cuda_graph = result.can_run_cuda_graph
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -1333,6 +1362,25 @@ class SchedulerDisaggregationPrefillMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
         self.maybe_send_health_check_signal()
+
+    def has_early_streamed_prefill_transfers(self: Scheduler) -> bool:
+        """True when only early-streamed PP prefill transfers or draining PP
+        microbatch slots keep the scheduler busy."""
+        if (
+            self.disaggregation_mode != DisaggregationMode.PREFILL
+            or get_parallel().pp_size <= 1
+        ):
+            return False
+        transfer_q = getattr(self, "disagg_prefill_transfer_queue", None)
+        if transfer_q and not all(r.finished_output for r in transfer_q):
+            return False
+        bootstrap_q = getattr(self, "disagg_prefill_bootstrap_queue", None)
+        return (
+            self.running_batch.is_empty()
+            and not self.waiting_queue
+            and not self.chunked_reqs
+            and (bootstrap_q is None or not bootstrap_q.queue)
+        )
 
     def _abort_prefill_transfer(self: Scheduler, recv_req: AbortReq) -> None:
         for req in self.disagg_prefill_transfer_queue:

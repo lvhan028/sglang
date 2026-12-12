@@ -123,6 +123,32 @@ class TestSchedulerFlushCache(unittest.TestCase):
         self.assertIsNotNone(scheduler.flush_wrapper._pending)
         scheduler.send_output.assert_not_called()
 
+    def test_no_timeout_defers_for_early_streamed_transfers(self):
+        flush_cache = MagicMock(return_value=True)
+        is_fully_idle = MagicMock(return_value=False)
+        send_output = MagicMock()
+        wrapper = SchedulerFlushWrapper(
+            flush_cache=flush_cache,
+            is_fully_idle=is_fully_idle,
+            send_output=send_output,
+            has_early_streamed_transfers=lambda: True,
+        )
+        req = FlushCacheReqInput(timeout_s=None)
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.flush_wrapper.time.monotonic",
+            return_value=10.0,
+        ):
+            output = wrapper.handle(req)
+
+        self.assertIsNone(output)
+        self.assertEqual(wrapper._pending, (req, 20.0))
+        is_fully_idle.return_value = True
+        wrapper.check_pending()
+        flush_cache.assert_called_once()
+        send_output.assert_called_once()
+        self.assertTrue(send_output.call_args.args[0].success)
+
 
 if __name__ == "__main__":
     unittest.main()

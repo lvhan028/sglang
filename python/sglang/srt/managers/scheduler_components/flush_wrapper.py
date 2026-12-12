@@ -12,11 +12,13 @@ class SchedulerFlushWrapper:
         flush_cache: Callable[[], bool],
         is_fully_idle: Callable[[], bool],
         send_output: Callable[[FlushCacheReqOutput, FlushCacheReqInput], None],
+        has_early_streamed_transfers: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._flush_cache = flush_cache
         self._is_fully_idle = is_fully_idle
         # Answers a deferred flush through the scheduler's control-reply path.
         self._send_output = send_output
+        self._has_early_streamed_transfers = has_early_streamed_transfers
         self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
 
     def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
@@ -28,7 +30,14 @@ class SchedulerFlushWrapper:
 
         timeout_s = float(recv_req.timeout_s or 0.0)
         if timeout_s <= 0.0:
-            return FlushCacheReqOutput(success=self._flush_cache())
+            if (
+                not self._is_fully_idle()
+                and self._has_early_streamed_transfers is not None
+                and self._has_early_streamed_transfers()
+            ):
+                timeout_s = 10.0
+            else:
+                return FlushCacheReqOutput(success=self._flush_cache())
 
         if self._is_fully_idle():
             return FlushCacheReqOutput(success=self._flush_cache())

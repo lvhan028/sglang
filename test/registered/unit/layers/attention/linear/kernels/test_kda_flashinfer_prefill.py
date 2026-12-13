@@ -171,5 +171,64 @@ class TestFlashInferKDAPrefillDispatch(CustomTestCase):
         self.assertEqual(triton_kernel.calls, 0)
 
 
+class TestKDAPrefillTrackMaskNoNonzero(CustomTestCase):
+    def test_init_forward_metadata_uses_cpu_track_mask_without_nonzero(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend.device = torch.device("cpu")
+        backend._mamba_chunk_size = 64
+        backend.prefill_graph_metadata = None
+        backend.kernel_dispatcher = SimpleNamespace(
+            extend_kernel=SimpleNamespace(
+                wants_int64_query_start_loc=False,
+                uses_state_checkpoints=False,
+            )
+        )
+
+        class _FailOnNonzeroTensor:
+            def nonzero(self, *args, **kwargs):
+                raise AssertionError("GPU nonzero() must not be called when CPU track metadata exists")
+
+        track_indices = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=4,
+            mamba_track_mask=_FailOnNonzeroTensor(),
+            mamba_track_indices=track_indices,
+            mamba_prefill_track_mask_cpu=[False, True, False, True],
+            mamba_track_seqlens_cpu=[0, 128, 0, 256],
+            extend_seq_lens_cpu=[64, 128, 64, 256],
+            extend_prefix_lens_cpu=[0, 0, 0, 0],
+        )
+
+        # Simulate super().init_forward_metadata leaving mamba_track_mask_indices=None
+        # so KDAAttnBackend.init_forward_metadata exercises its own CPU branch.
+        def _fake_super_init(self_arg, batch_arg):
+            self_arg.forward_metadata = ForwardMetadata(
+                query_start_loc=torch.tensor([0, 64, 192, 256, 512], dtype=torch.int32),
+                mamba_cache_indices=torch.arange(4, dtype=torch.int64),
+                has_mamba_track_mask=True,
+                mamba_track_mask_indices=None,
+            )
+
+        with patch(
+            "sglang.srt.layers.attention.hybrid_linear_attn_backend.MambaAttnBackendBase.init_forward_metadata",
+            new=_fake_super_init,
+        ):
+            backend.init_forward_metadata(fb)
+
+        self.assertEqual(
+            backend.forward_metadata.mamba_track_mask_indices.tolist(), [1, 3]
+        )
+        self.assertEqual(
+            backend.forward_metadata.conv_states_mask_indices.tolist(), [20, 40]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

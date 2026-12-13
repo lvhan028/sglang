@@ -36,6 +36,7 @@ import weakref
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Callable, Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -84,22 +85,34 @@ def _is_device_stream_capturing(device_module) -> bool:
     return bool(fn()) if fn is not None else False
 
 
+def _coalesce_sorted_page_runs_np(pages: np.ndarray) -> list[tuple[int, int]]:
+    """Coalesce a sorted unique 1D int64 numpy array into ``(start_page, num_pages)`` runs."""
+    if pages.size == 0:
+        return []
+    if pages.size == 1:
+        return [(int(pages[0]), 1)]
+    diffs = np.diff(pages)
+    breaks = np.flatnonzero(diffs != 1)
+    starts = np.empty(breaks.size + 1, dtype=np.int64)
+    ends = np.empty(breaks.size + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = breaks + 1
+    ends[:-1] = breaks + 1
+    ends[-1] = pages.size
+    return [
+        (int(pages[s]), int(e - s))
+        for s, e in zip(starts.tolist(), ends.tolist())
+    ]
+
+
 def _coalesce_sorted_page_runs(page_ids: torch.Tensor) -> list[tuple[int, int]]:
     """Coalesce a sorted 1D tensor of physical page IDs into ``(start_page, num_pages)`` runs."""
     if page_ids.numel() == 0:
         return []
-    pages = page_ids.detach().cpu().tolist()
-    runs: list[tuple[int, int]] = []
-    start = prev = int(pages[0])
-    for p_raw in pages[1:]:
-        p = int(p_raw)
-        if p == prev + 1:
-            prev = p
-        elif p > prev:
-            runs.append((start, prev - start + 1))
-            start = prev = p
-    runs.append((start, prev - start + 1))
-    return runs
+    pages = page_ids.detach().cpu().numpy().astype(np.int64, copy=False)
+    if pages.size > 1 and not bool(np.all(pages[1:] > pages[:-1])):
+        pages = np.unique(pages)
+    return _coalesce_sorted_page_runs_np(pages)
 
 
 def _close_ipc_handles(opened_bases: list[int]) -> None:
@@ -200,6 +213,12 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         n_pages = int(page_ids.numel())
         if n_pages == 0:
             return
+        if page_ids.device != self.remote_buffer.device:
+            if page_ids.device.type == "cpu" and self.remote_buffer.is_cuda:
+                page_ids = page_ids.pin_memory()
+            page_ids = page_ids.to(
+                device=self.remote_buffer.device, dtype=torch.long, non_blocking=True
+            )
         local_idx = self.pool._local_layer_idx(layer_id)
         is_owned = self.pool._is_layer_owned(layer_id)
         owner_rank = self.pool._get_layer_owner_rank(layer_id)
@@ -532,6 +551,10 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         ] = None
         self._kv_staging_buf: Optional[torch.Tensor] = None
         self._max_staging_pages: int = _DEFAULT_MAX_STAGING_PAGES
+        self._page_plan_stream = None
+        self._page_plan_done_event = None
+        self._page_plan_pinned: Optional[torch.Tensor] = None
+        self._page_plan_gpu_scratch: Optional[torch.Tensor] = None
         super().__init__(*args, **kwargs)
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
@@ -539,6 +562,17 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_start = self.start_layer + my_start
         # Map peer CP ranks' owned KV & Index-K buffers once both buffers exist.
         self._init_layer_dma_ipc()
+        # Pre-allocate page-plan stream and tiny (256 KB) pinned+GPU scratch
+        # buffers at init so the first serving request never triggers a
+        # stream-synchronizing cudaHostAlloc/cudaMalloc on plan_stream.
+        if (
+            self.layer_shard_enabled
+            and torch.cuda.is_available()
+            and torch.device(self.device).type == "cuda"
+        ):
+            self._get_page_plan_resources()
+            self._get_page_plan_pinned(65536, torch.int32)
+            self._get_page_plan_gpu_scratch(65536, torch.int32)
 
     # ---- layer ownership helpers ------------------------------------------
 
@@ -827,6 +861,34 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             byte_off = start_page * stride
             memcpy(dst_base + byte_off, src_base + byte_off, num_pages * stride, stream)
 
+    def _get_page_plan_resources(self):
+        if not torch.cuda.is_available() or torch.device(self.device).type != "cuda":
+            return None, None
+        if self._page_plan_stream is None:
+            self._page_plan_stream = torch.cuda.Stream(device=self.device)
+            self._page_plan_done_event = torch.cuda.Event()
+        return self._page_plan_stream, self._page_plan_done_event
+
+    def _get_page_plan_pinned(self, num_elems: int, dtype: torch.dtype) -> torch.Tensor:
+        buf = self._page_plan_pinned
+        if buf is None or buf.dtype != dtype or buf.numel() < num_elems:
+            cap = max(num_elems, 65536)
+            cap = 1 << (cap - 1).bit_length()
+            buf = torch.empty(cap, dtype=dtype, pin_memory=True)
+            self._page_plan_pinned = buf
+        return buf[:num_elems]
+
+    def _get_page_plan_gpu_scratch(
+        self, num_elems: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        buf = self._page_plan_gpu_scratch
+        if buf is None or buf.dtype != dtype or buf.numel() < num_elems:
+            cap = max(num_elems, 65536)
+            cap = 1 << (cap - 1).bit_length()
+            buf = torch.empty(cap, dtype=dtype, device=self.device)
+            self._page_plan_gpu_scratch = buf
+        return buf[:num_elems]
+
     def set_active_pages(
         self,
         prefix_page_ids: Optional[torch.Tensor],
@@ -835,6 +897,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         active_page_ids_resolver: Optional[
             Callable[[], Optional[torch.Tensor]]
         ] = None,
+        prefix_page_runs: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Restrict owner-broadcasts to the batch's active physical pages.
 
@@ -850,7 +913,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.remote_kv_layer_id = None
         self.index_key_cache.remote_layer_id = None
         self._active_prefix_page_ids = prefix_page_ids
-        self._active_prefix_page_runs = None
+        self._active_prefix_page_runs = prefix_page_runs
         self._active_page_ids = active_page_ids
         self._active_page_ids_resolver = active_page_ids_resolver
 
@@ -935,6 +998,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         n_pages = int(page_ids.numel())
         if n_pages == 0:
             return
+        if page_ids.device != self.remote_kv_buffer.device:
+            if page_ids.device.type == "cpu" and self.remote_kv_buffer.is_cuda:
+                page_ids = page_ids.pin_memory()
+            page_ids = page_ids.to(
+                device=self.remote_kv_buffer.device, dtype=torch.long, non_blocking=True
+            )
         if self.remote_kv_buffer.shape[0] % self.page_size != 0:
             local_idx = self._local_layer_idx(layer_id)
             src_tensor = (
@@ -1392,50 +1461,126 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.index_key_cache.load_cpu_copy(kv_cache_cpu_dict["index_k"], indices)
 
 
+def _unique_physical_pages_with_runs(
+    slot_chunks: list[torch.Tensor],
+    page_size: int,
+    device: torch.device | str,
+    *,
+    write_event=None,
+    plan_stream=None,
+    plan_done_event=None,
+    get_pinned_fn=None,
+    get_gpu_scratch_fn=None,
+    prefer_cpu_tensor: bool = False,
+) -> tuple[torch.Tensor, Optional[list[tuple[int, int]]]]:
+    if not slot_chunks:
+        target_device = "cpu" if prefer_cpu_tensor else device
+        return torch.empty((0,), dtype=torch.long, device=target_device), []
+
+    first = slot_chunks[0]
+    if first.is_cuda and not _is_device_stream_capturing(torch.cuda):
+        use_plan_stream = (
+            plan_stream is not None
+            and plan_done_event is not None
+            and write_event is not None
+        )
+        if use_plan_stream:
+            plan_stream.wait_event(write_event)
+            stream_ctx = torch.cuda.stream(plan_stream)
+        else:
+            stream_ctx = nullcontext()
+        with stream_ctx:
+            n = sum(int(c.numel()) for c in slot_chunks)
+            if n == 0:
+                target_device = "cpu" if prefer_cpu_tensor else device
+                return torch.empty((0,), dtype=torch.long, device=target_device), []
+            if get_gpu_scratch_fn is not None:
+                slots = get_gpu_scratch_fn(n, first.dtype)
+                if len(slot_chunks) == 1:
+                    slots.copy_(first)
+                else:
+                    torch.cat(slot_chunks, out=slots)
+            else:
+                slots = (
+                    torch.cat(slot_chunks)
+                    if len(slot_chunks) > 1
+                    else first.contiguous()
+                )
+            if get_pinned_fn is not None:
+                host_slots = get_pinned_fn(n, slots.dtype)
+                host_slots.copy_(slots, non_blocking=True)
+            else:
+                host_slots = torch.empty(n, dtype=slots.dtype, pin_memory=True)
+                host_slots.copy_(slots, non_blocking=True)
+            if use_plan_stream:
+                plan_done_event.record(plan_stream)
+                plan_done_event.synchronize()
+            else:
+                torch.cuda.current_stream(slots.device).synchronize()
+        arr = host_slots.numpy()
+        valid = arr[arr >= 0]
+        if valid.size == 0:
+            target_device = "cpu" if prefer_cpu_tensor else device
+            return torch.empty((0,), dtype=torch.long, device=target_device), []
+        unique_pages_np = np.unique(valid.astype(np.int64, copy=False) // page_size)
+        runs = _coalesce_sorted_page_runs_np(unique_pages_np)
+        pages_cpu = torch.from_numpy(unique_pages_np)
+        if prefer_cpu_tensor:
+            return pages_cpu, runs
+        return (
+            pages_cpu.pin_memory().to(
+                device=device, dtype=torch.long, non_blocking=True
+            ),
+            runs,
+        )
+
+    slots = torch.cat(slot_chunks) if len(slot_chunks) > 1 else first
+    slots = slots[slots >= 0]
+    if slots.numel() == 0:
+        return torch.empty((0,), dtype=torch.long, device=device), []
+    pages = torch.div(slots, page_size, rounding_mode="floor").to(
+        device=device, dtype=torch.long
+    )
+    return torch.unique(pages, sorted=True), None
+
+
 def _unique_physical_pages(
     slot_chunks: list[torch.Tensor],
     page_size: int,
     device: torch.device | str,
 ) -> torch.Tensor:
-    if not slot_chunks:
-        return torch.empty((0,), dtype=torch.long, device=device)
-    slots = torch.cat(slot_chunks) if len(slot_chunks) > 1 else slot_chunks[0]
-    slots = slots[slots >= 0]
-    if slots.numel() == 0:
-        return torch.empty((0,), dtype=torch.long, device=device)
-    pages = torch.div(slots, page_size, rounding_mode="floor").to(
-        device=device, dtype=torch.long
-    )
-    return torch.unique(pages, sorted=True)
+    pages, _ = _unique_physical_pages_with_runs(slot_chunks, page_size, device)
+    return pages
 
 
-def extract_layer_split_page_plan(
+def _extract_layer_split_page_plan_impl(
     req_to_token: torch.Tensor,
     forward_batch,
     *,
     page_size: int,
     device: torch.device | str,
+    write_event=None,
+    plan_stream=None,
+    plan_done_event=None,
+    get_pinned_fn=None,
+    get_gpu_scratch_fn=None,
+    prefer_cpu_tensor: bool = False,
 ) -> tuple[
-    Optional[torch.Tensor], Optional[Callable[[], Optional[torch.Tensor]]]
+    Optional[torch.Tensor],
+    Optional[Callable[[], Optional[torch.Tensor]]],
+    Optional[list[tuple[int, int]]],
 ]:
-    """Compute ``(prefix_page_ids, active_page_ids_resolver)`` for a batch.
-
-    ``prefix_page_ids`` is computed eagerly (0 GPU ops on cold chunks where all
-    prefix lengths are 0). ``active_page_ids`` is resolved lazily only if an
-    unprefetched fallback broadcast actually needs it, eliminating an
-    unnecessary per-step GPU ``torch.unique`` synchronization on the hot path.
-    """
     forward_mode = getattr(forward_batch, "forward_mode", None)
     if (
         forward_mode is None
         or not forward_mode.is_extend()
         or forward_mode.is_idle()
     ):
-        return None, None
+        return None, None, None
     seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
     req_pool_indices = getattr(forward_batch, "req_pool_indices", None)
     if seq_lens_cpu is None or req_pool_indices is None or len(seq_lens_cpu) == 0:
-        return None, None
+        return None, None, None
 
     req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
     if req_pool_indices_cpu is None:
@@ -1459,12 +1604,58 @@ def extract_layer_split_page_plan(
                 req_to_token[req_idx, 0 : min(prefix_len, seq_len) : page_size]
             )
 
-    prefix_pages = _unique_physical_pages(prefix_chunks, page_size, device)
+    prefix_pages, prefix_runs = _unique_physical_pages_with_runs(
+        prefix_chunks,
+        page_size,
+        device,
+        write_event=write_event,
+        plan_stream=plan_stream,
+        plan_done_event=plan_done_event,
+        get_pinned_fn=get_pinned_fn,
+        get_gpu_scratch_fn=get_gpu_scratch_fn,
+        prefer_cpu_tensor=prefer_cpu_tensor,
+    )
 
     def _resolve_active_pages() -> torch.Tensor:
-        return _unique_physical_pages(active_chunks, page_size, device)
+        pages, _ = _unique_physical_pages_with_runs(
+            active_chunks,
+            page_size,
+            device,
+            write_event=write_event,
+            plan_stream=plan_stream,
+            plan_done_event=plan_done_event,
+            get_pinned_fn=get_pinned_fn,
+            get_gpu_scratch_fn=get_gpu_scratch_fn,
+            prefer_cpu_tensor=False,
+        )
+        return pages
 
-    return prefix_pages, _resolve_active_pages
+    return prefix_pages, _resolve_active_pages, prefix_runs
+
+
+def extract_layer_split_page_plan(
+    req_to_token: torch.Tensor,
+    forward_batch,
+    *,
+    page_size: int,
+    device: torch.device | str,
+) -> tuple[
+    Optional[torch.Tensor], Optional[Callable[[], Optional[torch.Tensor]]]
+]:
+    """Compute ``(prefix_page_ids, active_page_ids_resolver)`` for a batch.
+
+    ``prefix_page_ids`` is computed eagerly (0 GPU ops on cold chunks where all
+    prefix lengths are 0). ``active_page_ids`` is resolved lazily only if an
+    unprefetched fallback broadcast actually needs it, eliminating an
+    unnecessary per-step GPU ``torch.unique`` synchronization on the hot path.
+    """
+    prefix_pages, active_resolver, _ = _extract_layer_split_page_plan_impl(
+        req_to_token,
+        forward_batch,
+        page_size=page_size,
+        device=device,
+    )
+    return prefix_pages, active_resolver
 
 
 def extract_layer_split_active_pages(
@@ -1510,18 +1701,41 @@ def layer_split_active_pages_scope(
         yield
         return
 
-    prefix_pages, active_resolver = extract_layer_split_page_plan(
+    enable_tracking = getattr(req_to_token_pool, "enable_write_event_tracking", None)
+    if enable_tracking is not None:
+        enable_tracking()
+
+    layer_split_pool = getattr(token_to_kv_pool, "full_kv_pool", token_to_kv_pool)
+    get_plan_res = getattr(layer_split_pool, "_get_page_plan_resources", None)
+    plan_stream, plan_done_event = (
+        get_plan_res() if get_plan_res is not None else (None, None)
+    )
+    get_pinned_fn = getattr(layer_split_pool, "_get_page_plan_pinned", None)
+    get_gpu_scratch_fn = getattr(layer_split_pool, "_get_page_plan_gpu_scratch", None)
+    write_event = getattr(req_to_token_pool, "_write_event", None)
+    prefer_cpu_tensor = bool(getattr(layer_split_pool, "uses_zero_sm_prefetch", False))
+
+    prefix_pages, active_resolver, prefix_runs = _extract_layer_split_page_plan_impl(
         req_to_token_pool.req_to_token,
         forward_batch,
         page_size=token_to_kv_pool.page_size,
         device=token_to_kv_pool.device,
+        write_event=write_event,
+        plan_stream=plan_stream,
+        plan_done_event=plan_done_event,
+        get_pinned_fn=get_pinned_fn,
+        get_gpu_scratch_fn=get_gpu_scratch_fn,
+        prefer_cpu_tensor=prefer_cpu_tensor,
     )
     if active_resolver is None:
         yield
         return
 
     token_to_kv_pool.set_active_pages(
-        prefix_pages, None, active_page_ids_resolver=active_resolver
+        prefix_pages,
+        None,
+        active_page_ids_resolver=active_resolver,
+        prefix_page_runs=prefix_runs,
     )
     try:
         yield

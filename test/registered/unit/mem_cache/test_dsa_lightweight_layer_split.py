@@ -1625,17 +1625,19 @@ class TestIndexKeyAsyncPrefetchAndLocalWrite(unittest.TestCase):
         )
         req_pool = SimpleNamespace(req_to_token=req_to_token)
 
-        orig_unique = ls_mod._unique_physical_pages
+        orig_unique = ls_mod._unique_physical_pages_with_runs
         non_empty_calls = []
 
-        def spy_unique(slot_chunks, page_size, device):
+        def spy_unique(slot_chunks, page_size, device, **kwargs):
             if slot_chunks:
                 non_empty_calls.append(len(slot_chunks))
-            return orig_unique(slot_chunks, page_size, device)
+            return orig_unique(slot_chunks, page_size, device, **kwargs)
 
-        # Cold chunk: 0 non-empty _unique_physical_pages calls when prefetched!
+        # Cold chunk: 0 non-empty _unique_physical_pages_with_runs calls when prefetched!
         cold_batch = _make_fake_extend_batch([0], [_PAGE_SIZE], [0])
-        with patch.object(ls_mod, "_unique_physical_pages", side_effect=spy_unique):
+        with patch.object(
+            ls_mod, "_unique_physical_pages_with_runs", side_effect=spy_unique
+        ):
             scopes = [
                 layer_split_active_pages_scope(p, req_pool, cold_batch) for p in pools
             ]
@@ -1658,7 +1660,9 @@ class TestIndexKeyAsyncPrefetchAndLocalWrite(unittest.TestCase):
         # active_pages stays lazy unless an unprefetched fallback runs.
         warm_batch = _make_fake_extend_batch([0], [2 * _PAGE_SIZE], [_PAGE_SIZE])
         non_empty_calls.clear()
-        with patch.object(ls_mod, "_unique_physical_pages", side_effect=spy_unique):
+        with patch.object(
+            ls_mod, "_unique_physical_pages_with_runs", side_effect=spy_unique
+        ):
             scopes = [
                 layer_split_active_pages_scope(p, req_pool, warm_batch) for p in pools
             ]
@@ -2697,6 +2701,122 @@ class TestIndexKeyAsyncPrefetchAndLocalWrite(unittest.TestCase):
         finally:
             mla_host.destroy()
             dsa_host.destroy()
+
+
+class TestLayerSplitPagePlanNoSync(CustomTestCase):
+    def test_coalesce_sorted_page_runs_np_matches_reference(self):
+        from sglang.srt.mem_cache.dsa_cache_layer_split import (
+            _coalesce_sorted_page_runs,
+            _coalesce_sorted_page_runs_np,
+        )
+
+        cases = [
+            [],
+            [7],
+            [1, 2, 3, 4],
+            [0, 2, 3, 4, 9, 11, 12],
+            [5, 10, 20],
+        ]
+        for vals in cases:
+            arr = np.asarray(vals, dtype=np.int64)
+            t = torch.tensor(vals, dtype=torch.long)
+            self.assertEqual(
+                _coalesce_sorted_page_runs_np(arr),
+                _coalesce_sorted_page_runs(t),
+            )
+
+    def test_cuda_plan_stream_does_not_stall_behind_forward_stream(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for stream isolation test")
+        import time
+
+        from sglang.srt.mem_cache.dsa_cache_layer_split import (
+            _extract_layer_split_page_plan_impl,
+        )
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        device = torch.device("cuda:0")
+        page_size = 64
+        req_pool = ReqToTokenPool(
+            size=4,
+            max_context_len=1024,
+            device=str(device),
+            enable_memory_saver=False,
+        )
+        req_pool.enable_write_event_tracking()
+
+        # Write req_to_token on schedule_stream (matching scheduler.py).
+        schedule_stream = torch.cuda.Stream(device=device)
+        forward_stream = torch.cuda.Stream(device=device)
+        plan_stream = torch.cuda.Stream(device=device)
+        plan_done_event = torch.cuda.Event()
+
+        slots = torch.cat(
+            [
+                torch.arange(3 * page_size, 4 * page_size, dtype=torch.int32, device=device),
+                torch.arange(4 * page_size, 5 * page_size, dtype=torch.int32, device=device),
+                torch.arange(9 * page_size, 10 * page_size, dtype=torch.int32, device=device),
+            ]
+        )
+        with torch.cuda.stream(schedule_stream):
+            req_pool.write((1, slice(0, 192)), slots)
+        schedule_stream.synchronize()
+
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: True, is_idle=lambda: False),
+            req_pool_indices=torch.tensor([1], dtype=torch.int32, device=device),
+            req_pool_indices_cpu=torch.tensor([1], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([256], dtype=torch.int32),
+            extend_prefix_lens_cpu=[192],
+        )
+
+        # Pre-allocate pinned host + GPU scratch buffers (matching pool __init__)
+        # and warm up once so no first-use cudaMalloc/cudaHostAlloc runs during timing.
+        pinned_buf = torch.empty(1024, dtype=torch.int32, pin_memory=True)
+        gpu_scratch = torch.empty(1024, dtype=torch.int32, device=device)
+        get_pinned = lambda n, dt: pinned_buf[:n]
+        get_gpu_scratch = lambda n, dt: gpu_scratch[:n]
+
+        _extract_layer_split_page_plan_impl(
+            req_pool.req_to_token,
+            batch,
+            page_size=page_size,
+            device=device,
+            write_event=req_pool._write_event,
+            plan_stream=plan_stream,
+            plan_done_event=plan_done_event,
+            get_pinned_fn=get_pinned,
+            get_gpu_scratch_fn=get_gpu_scratch,
+            prefer_cpu_tensor=True,
+        )
+
+        # Stall forward_stream with a ~60ms GPU sleep; plan_stream must NOT wait for it.
+        with torch.cuda.stream(forward_stream):
+            torch.cuda._sleep(int(12e7))
+            t0 = time.perf_counter()
+            prefix_pages, active_resolver, prefix_runs = (
+                _extract_layer_split_page_plan_impl(
+                    req_pool.req_to_token,
+                    batch,
+                    page_size=page_size,
+                    device=device,
+                    write_event=req_pool._write_event,
+                    plan_stream=plan_stream,
+                    plan_done_event=plan_done_event,
+                    get_pinned_fn=get_pinned,
+                    get_gpu_scratch_fn=get_gpu_scratch,
+                    prefer_cpu_tensor=True,
+                )
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        forward_stream.synchronize()
+
+        self.assertEqual(prefix_pages.tolist(), [3, 4, 9])
+        self.assertEqual(prefix_runs, [(3, 2), (9, 1)])
+        self.assertEqual(prefix_pages.device.type, "cpu")
+        self.assertIsNotNone(active_resolver)
+        # Must complete far faster than the ~60ms sleep on forward_stream.
+        self.assertLess(elapsed_ms, 10.0)
 
 
 if __name__ == "__main__":

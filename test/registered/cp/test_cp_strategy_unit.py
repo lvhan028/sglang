@@ -1442,6 +1442,28 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
 
+    def test_interleave_moe_num_token_non_padded_avoids_pageable_h2d_tensor_copy(self):
+        strategy = InterleaveCPStrategy(cp_size=4)
+        meta = strategy.build_metadata(num_tokens=10, seqs_len=[10])
+        fb = SimpleNamespace(
+            attn_cp_metadata=meta,
+            input_ids=torch.zeros(10, dtype=torch.int64),
+        )
+        with (
+            get_parallel().override(attn_cp_rank=1, attn_cp_size=4),
+            patch(
+                "sglang.srt.layers.cp.interleave.torch.tensor",
+                side_effect=AssertionError("must not call pageable torch.tensor"),
+            ),
+        ):
+            t1 = strategy.moe_num_token_non_padded(fb)
+            t2 = strategy.moe_num_token_non_padded(fb)
+
+        self.assertIs(t1, t2)
+        self.assertEqual(t1.shape, ())
+        self.assertEqual(t1.dtype, torch.int32)
+        self.assertEqual(int(t1.item()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -774,13 +774,25 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
-                self.forward_metadata.mamba_track_mask_indices = (
-                    forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
-                )
+                if self._has_cpu_prefill_track_metadata(forward_batch):
+                    rows = [
+                        i
+                        for i, track in enumerate(
+                            forward_batch.mamba_prefill_track_mask_cpu
+                        )
+                        if track
+                    ]
+                    self.forward_metadata.mamba_track_mask_indices = (
+                        self._track_indices_to_device(rows)
+                    )
+                else:
+                    self.forward_metadata.mamba_track_mask_indices = (
+                        forward_batch.mamba_track_mask.nonzero(as_tuple=True)[0]
+                    )
             self.forward_metadata.conv_states_mask_indices = (
-                forward_batch.mamba_track_indices[
-                    self.forward_metadata.mamba_track_mask_indices
-                ]
+                forward_batch.mamba_track_indices.index_select(
+                    0, self.forward_metadata.mamba_track_mask_indices
+                )
             )
             if (
                 self.kernel_dispatcher.extend_kernel.uses_state_checkpoints

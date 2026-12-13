@@ -316,12 +316,14 @@ class Mamba2Metadata(ForwardMetadata):
         mamba_track_mask_indices = None
         conv_states_mask_indices = None
         if forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            conv_states_mask_indices = forward_batch.mamba_track_indices[
-                mamba_track_mask_indices
-            ]
+            mamba_track_mask_indices = forward_metadata.mamba_track_mask_indices
+            if mamba_track_mask_indices is None:
+                mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                    as_tuple=True
+                )[0]
+            conv_states_mask_indices = forward_batch.mamba_track_indices.index_select(
+                0, mamba_track_mask_indices
+            )
         return Mamba2Metadata(
             query_start_loc=query_start_loc,
             mamba_cache_indices=forward_metadata.mamba_cache_indices,

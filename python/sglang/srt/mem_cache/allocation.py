@@ -100,6 +100,9 @@ def write_cache_indices(
             out_cache_loc,
             req_to_token_pool.req_to_token.shape[1],
         )
+        record_write_event = getattr(req_to_token_pool, "record_write_event", None)
+        if record_write_event is not None:
+            record_write_event()
     else:
         pt = 0
         for i in range(req_pool_indices_cpu.shape[0]):

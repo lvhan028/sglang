@@ -400,6 +400,10 @@ class ReqToTokenPool:
     state: Optional[StateStorage] = None
     # Whether a row names its request's state slot (the hybrid tables).
     holds_state_slots: bool = False
+    # Class-level defaults for subclasses (e.g. DecodeReqToTokenPool /
+    # HybridMambaDecodeReqToTokenPool) that bypass ReqToTokenPool.__init__.
+    _track_write_event: bool = False
+    _write_event: Optional[Any] = None
 
     def __init__(
         self,
@@ -428,9 +432,27 @@ class ReqToTokenPool:
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
+        try:
+            self._track_write_event: bool = bool(
+                get_parallel().enable_dsa_cache_layer_split
+            )
+        except ValueError:
+            self._track_write_event = False
+        self._write_event: Optional[Any] = None
+
+    def enable_write_event_tracking(self) -> None:
+        self._track_write_event = True
+
+    def record_write_event(self) -> None:
+        if not self._track_write_event or not self.req_to_token.is_cuda:
+            return
+        if self._write_event is None:
+            self._write_event = torch.cuda.Event()
+        self._write_event.record(torch.cuda.current_stream(self.req_to_token.device))
 
     def write(self, indices, values):
         self.req_to_token[indices] = values
+        self.record_write_event()
 
     def available_size(self):
         return len(self.free_slots)
@@ -4515,6 +4537,7 @@ class HybridLinearKVPool(KVCache):
         active_page_ids: Optional[torch.Tensor] = None,
         *,
         active_page_ids_resolver=None,
+        prefix_page_runs: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         setter = getattr(self.full_kv_pool, "set_active_pages", None)
         if setter is not None:
@@ -4522,6 +4545,7 @@ class HybridLinearKVPool(KVCache):
                 prefix_page_ids,
                 active_page_ids,
                 active_page_ids_resolver=active_page_ids_resolver,
+                prefix_page_runs=prefix_page_runs,
             )
 
     def clear_active_pages(self) -> None:

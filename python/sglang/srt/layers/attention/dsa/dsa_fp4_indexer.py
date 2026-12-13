@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple, Type
+from typing import TYPE_CHECKING, Optional, Tuple, Type
 
 import torch
 
@@ -117,7 +117,18 @@ class Fp4Indexer(Indexer):
         key: torch.Tensor,
         act_quant,
         out_cache_loc: torch.Tensor,
+        *,
+        write_buf: Optional[torch.Tensor] = None,
     ) -> None:
+        if write_buf is not None:
+            store_fp4_index_k_cache(
+                key,
+                write_buf,
+                out_cache_loc.contiguous(),
+                page_size=pool.index_page_size,
+                rne=True,
+            )
+            return
         for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
             store_fp4_index_k_cache(
                 key if rows is None else key.index_select(0, rows),

@@ -4457,6 +4457,78 @@ class HybridLinearKVPool(KVCache):
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 
+    @property
+    def layer_shard_enabled(self) -> bool:
+        return bool(getattr(self.full_kv_pool, "layer_shard_enabled", False))
+
+    @property
+    def layer_shard_rank(self) -> Optional[int]:
+        return getattr(self.full_kv_pool, "layer_shard_rank", None)
+
+    @property
+    def layer_shard_size(self) -> int:
+        return int(getattr(self.full_kv_pool, "layer_shard_size", 1))
+
+    @property
+    def uses_zero_sm_prefetch(self) -> bool:
+        if getattr(self, "layer_transfer_counter", None) is not None:
+            return False
+        return bool(getattr(self.full_kv_pool, "uses_zero_sm_prefetch", False))
+
+    def _is_layer_owned(self, layer_id: int) -> bool:
+        if not self.layer_shard_enabled:
+            return True
+        return self.full_kv_pool._is_layer_owned(
+            self._transfer_full_attention_id(layer_id)
+        )
+
+    def prefetch_kv_buffer(
+        self,
+        layer_id: int,
+        layer_transfer_counter=None,
+        layer_transfer_idx=None,
+    ) -> None:
+        prefetch = getattr(self.full_kv_pool, "prefetch_kv_buffer", None)
+        if prefetch is None:
+            return
+        if (
+            layer_transfer_counter is None
+            and getattr(self, "layer_transfer_counter", None) is not None
+        ):
+            layer_transfer_counter = self.layer_transfer_counter
+            if layer_transfer_idx is None:
+                layer_transfer_idx = layer_id - self.start_layer
+        prefetch(
+            self._transfer_full_attention_id(layer_id),
+            layer_transfer_counter=layer_transfer_counter,
+            layer_transfer_idx=layer_transfer_idx,
+        )
+
+    def finalize_pending_broadcasts(self) -> None:
+        finalize = getattr(self.full_kv_pool, "finalize_pending_broadcasts", None)
+        if finalize is not None:
+            finalize()
+
+    def set_active_pages(
+        self,
+        prefix_page_ids: Optional[torch.Tensor],
+        active_page_ids: Optional[torch.Tensor] = None,
+        *,
+        active_page_ids_resolver=None,
+    ) -> None:
+        setter = getattr(self.full_kv_pool, "set_active_pages", None)
+        if setter is not None:
+            setter(
+                prefix_page_ids,
+                active_page_ids,
+                active_page_ids_resolver=active_page_ids_resolver,
+            )
+
+    def clear_active_pages(self) -> None:
+        clearer = getattr(self.full_kv_pool, "clear_active_pages", None)
+        if clearer is not None:
+            clearer()
+
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
 
@@ -4476,6 +4548,9 @@ class HybridLinearKVPool(KVCache):
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the full-attention KV buffers."""
         layer_ids = list(self.full_attention_layer_id_mapping)
+        if self.layer_shard_enabled:
+            owned_start, owned_end = self.full_kv_pool._owned_local_layer_range()
+            layer_ids = layer_ids[owned_start:owned_end]
         if self.use_mla and _is_npu and layer_ids:
             data_ptrs, _, _ = self.get_contiguous_buf_infos()
             return layer_ids * (len(data_ptrs) // len(layer_ids))
@@ -4691,6 +4766,9 @@ class HybridLinearKVPool(KVCache):
             )
 
     def get_v_head_dim(self):
+        # Avoid triggering an owner-broadcast on layer-sharded MLA pools during init.
+        if self.use_mla and hasattr(self.full_kv_pool, "kv_lora_rank"):
+            return self.full_kv_pool.kv_lora_rank
         # Use start_layer to handle pipeline parallelism where layer 0
         # may not be present in this stage's buffer.
         return self.full_kv_pool.get_value_buffer(self.full_kv_pool.start_layer).shape[
@@ -4778,6 +4856,15 @@ class HybridLinearKVPool(KVCache):
             return
         layer_id = self._transfer_full_attention_id(layer_id)
         self.full_kv_pool.invalidate_index_buffer_for_layer(layer_id)
+
+    def prepare_index_k_write_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
+        if not self.use_dsa:
+            return None
+        self._wait_for_layer(layer_id)
+        layer_id = self._transfer_full_attention_id(layer_id)
+        if hasattr(self.full_kv_pool, "prepare_index_k_write_buffer"):
+            return self.full_kv_pool.prepare_index_k_write_buffer(layer_id)
+        return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id)
 
     def get_index_k_scale_buffer(
         self,

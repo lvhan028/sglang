@@ -412,12 +412,21 @@ def handle_model_specific_adjustments(server_args: Any):
                     f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
                     "support will be added later by the community."
                 )
-            if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:
+            if (
+                cfg.enable_dsa_cache_layer_split
+                and cfg.pp_size > 1
+                and model_arch != "KimiK31ForConditionalGeneration"
+            ):
                 raise ValueError(
                     "--enable-dsa-cache-layer-split is not supported with "
                     "pipeline parallelism (pp_size > 1) yet. It requires "
                     "prefill context parallelism, and CP + PP has not been "
                     "validated for this feature."
+                )
+            if cfg.enable_dsa_cache_layer_split and cfg.enable_unified_memory:
+                raise ValueError(
+                    "--enable-dsa-cache-layer-split is not supported with "
+                    "--enable-unified-memory."
                 )
 
         else:

@@ -1657,16 +1657,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.kv_args.dsa_index_k_token_bytes is None:
             raise RuntimeError("PD DCP needs a token-shardable DSA index-K (no kpool)")
         i = state_types.index(StateType.DSA)
-        src_ptrs, dst_ptrs, _ = self.get_mla_kv_ptrs_with_pp(
-            self.kv_args.state_data_ptrs[i],
-            registration_info.dst_state_data_ptrs[i],
-            StateType.DSA,
+        src_layer_ids = (
+            self.kv_args.state_layer_ids[i]
+            if i < len(self.kv_args.state_layer_ids)
+            else []
         )
-        src_lens, dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
-            self.kv_args.state_item_lens[i],
-            registration_info.dst_state_item_lens[i],
-            StateType.DSA,
+        dst_layer_ids = (
+            registration_info.dst_state_layer_ids[i]
+            if i < len(registration_info.dst_state_layer_ids)
+            else []
         )
+        if src_layer_ids or dst_layer_ids:
+            dst_indices = resolve_dcp_dst_entry_indices(
+                src_layer_ids,
+                dst_layer_ids,
+                len(self.kv_args.state_data_ptrs[i]),
+                len(registration_info.dst_state_data_ptrs[i]),
+            )
+            src_ptrs = self.kv_args.state_data_ptrs[i]
+            dst_ptrs = [
+                registration_info.dst_state_data_ptrs[i][j] for j in dst_indices
+            ]
+            src_lens = self.kv_args.state_item_lens[i]
+            dst_lens = [
+                registration_info.dst_state_item_lens[i][j] for j in dst_indices
+            ]
+        else:
+            src_ptrs, dst_ptrs, _ = self.get_mla_kv_ptrs_with_pp(
+                self.kv_args.state_data_ptrs[i],
+                registration_info.dst_state_data_ptrs[i],
+                StateType.DSA,
+            )
+            src_lens, dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                self.kv_args.state_item_lens[i],
+                registration_info.dst_state_item_lens[i],
+                StateType.DSA,
+            )
         pairs = [
             (src, dst, src_len)
             for src, dst, src_len, dst_len in zip(
@@ -2214,7 +2240,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if info is not None and self.attn_tp_size > info.dst_attn_tp_size:
+        if (
+            info is not None
+            and self.attn_tp_size > info.dst_attn_tp_size
+            and not get_parallel().enable_dsa_cache_layer_split
+        ):
             sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
                 self.attn_tp_size // info.dst_attn_tp_size
             )
@@ -2341,6 +2371,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
             if st == StateType.MAMBA:
+                if (
+                    self.layer_split_state_peer_only
+                    and target_rank_registration_info is not None
+                    and not self._is_layer_split_mamba_peer(
+                        target_rank_registration_info.dst_tp_rank,
+                        target_rank_registration_info.dst_attn_tp_size,
+                    )
+                ):
+                    continue
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
                     src_item_lens
                 ) != list(dst_item_lens):
@@ -3167,6 +3206,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only the last chunk we need to send the aux data;
                             # a non-peer sends KV pages only.
+                            send_aux_here = is_request_peer and (
+                                not self.layer_split_state_peer_only
+                                or self._is_layer_split_aux_peer(
+                                    target_rank_registration_info.dst_tp_rank,
+                                    target_rank_registration_info.dst_attn_tp_size,
+                                )
+                            )
                             ret = (
                                 self.send_aux(
                                     req,
@@ -3174,7 +3220,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_aux_ptrs,
                                     target_rank_registration_info.dst_aux_item_lens,
                                 )
-                                if is_request_peer
+                                if send_aux_here
                                 else 0
                             )
                             if ret != 0:

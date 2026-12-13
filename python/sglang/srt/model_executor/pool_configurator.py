@@ -716,12 +716,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             _should_elide_dsa_index_k,
         )
 
-        if (
-            allocate_all_layers
-            or kvc.server_args.enable_hisparse
-            or not _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker)
-        ):
+        if allocate_all_layers or kvc.server_args.enable_hisparse:
             num_indexer_layers = num_layers
+        elif not _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker):
+            from sglang.srt.layers.cp.utils import (
+                get_glm_dsa_layer_split_effective_num_layers,
+            )
+
+            num_indexer_layers = get_glm_dsa_layer_split_effective_num_layers(
+                kvc, num_layers
+            )
         else:
             from sglang.srt.layers.cp.utils import (
                 get_glm_dsa_cp_layer_shard_info,

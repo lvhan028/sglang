@@ -1101,6 +1101,7 @@ def _static_state_entries(
                     dsa_ptrs,
                     dsa_lens,
                     dsa_item_lens,
+                    layer_ids=token_to_kv_pool.get_kv_layer_ids(),
                 )
                 append_dsa_tail(dsa_pool)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):

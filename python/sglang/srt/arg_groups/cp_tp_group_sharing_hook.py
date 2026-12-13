@@ -83,8 +83,16 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 "CP/TP group sharing only supports DFLASH or native MTP with top-k 1."
             )
 
+    allow_layer_split = (
+        arch == "KimiK31ForConditionalGeneration"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.disaggregation_transfer_backend == "mooncake"
+        and not cfg.enable_unified_memory
+    )
     unsupported = {
-        "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split,
+        "enable-dsa-cache-layer-split": (
+            cfg.enable_dsa_cache_layer_split and not allow_layer_split
+        ),
         "dcp-size > 1": cfg.dcp_size > 1,
         "enable-mixed-chunk": cfg.enable_mixed_chunk,
         "moe-dp-size > 1": cfg.moe_dp_size > 1,

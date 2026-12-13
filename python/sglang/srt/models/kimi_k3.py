@@ -99,6 +99,11 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_finalize_layer_split_prefetch,
+    maybe_prefetch_next_full_attention_kv,
+    maybe_prefetch_next_full_attention_kv_zero_sm,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -3080,6 +3085,7 @@ class KimiK3DecoderLayer(nn.Module):
         self.all_reduce_fusion = not self._sp_moe and _fuses_attn_all_reduce(config)
 
         # Attention
+        self._is_full_attention_layer = not config.is_kda_layer(layer_idx)
         if config.is_kda_layer(layer_idx):
             self.self_attn = KimiK3DeltaAttention(
                 layer_idx=layer_idx,
@@ -3257,15 +3263,42 @@ class KimiK3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
+        prefetch_full_attention_layer_id: Optional[int] = None,
+        zero_sm_prefetch_before_self_attn_id: Optional[int] = None,
+        zero_sm_prefetch_after_self_attn_id: Optional[int] = None,
     ) -> torch.Tensor:
         if self._kda_dwdp is not None:
             self._kda_dwdp.on_layer_start(self.layer_idx)
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
+        if zero_sm_prefetch_before_self_attn_id is not None:
+            maybe_prefetch_next_full_attention_kv_zero_sm(
+                forward_batch, zero_sm_prefetch_before_self_attn_id
+            )
+        if prefetch_full_attention_layer_id is not None:
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, prefetch_full_attention_layer_id
+            )
+        if self._is_full_attention_layer:
+            # Under zero-SM DMA prefetch, join before DSA CP AllGather so every
+            # non-owner finishes reading cached prefix pages before the owner
+            # writes new tokens into any shared partial tail page.
+            maybe_finalize_layer_split_prefetch(forward_batch, for_dsa_consume=True)
         hidden_states = self._run_self_attn(
             hidden_states, positions, forward_batch, zero_allocator
         )
+        if prefetch_full_attention_layer_id is not None:
+            # Join kv_broadcast_stream before RS / MegaMoE when using NCCL
+            # broadcast (no-op under zero-SM copy-engine DMA).
+            maybe_finalize_layer_split_prefetch(forward_batch)
+        if zero_sm_prefetch_after_self_attn_id is not None:
+            # Under zero-SM copy-engine DMA, kick off the next DSA layer's
+            # prefix pull right after this DSA layer finishes reading its
+            # remote scratch buffer, overlapping across MegaMoE + KDA layers.
+            maybe_prefetch_next_full_attention_kv_zero_sm(
+                forward_batch, zero_sm_prefetch_after_self_attn_id
+            )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if self._kda_dwdp is not None:
             self._kda_dwdp.wait_issued()
@@ -3425,6 +3458,40 @@ class KimiK3LinearModel(nn.Module):
             self.kda_dwdp.build()
         if _is_gfx95:
             link_hip_paths(self)
+        stage_full_attn_layers = [
+            layer_id
+            for layer_id in config.full_attention_layer_ids
+            if self.start_layer <= layer_id < self.end_layer
+        ]
+        stage_full_attn_set = set(stage_full_attn_layers)
+        # Overlap each DSA layer's prefix broadcast with the immediately
+        # preceding linear-attention layer's local `_run_self_attn` window
+        # (after AG, before RS / MegaMoE) so `kv_broadcast_stream` NCCL never
+        # runs concurrently with whole-grid cooperative collectives.
+        self._prefetch_full_attn_before_self_attn: dict[int, int] = {}
+        for layer_id in stage_full_attn_layers:
+            prev_layer = layer_id - 1
+            if (
+                prev_layer >= self.start_layer
+                and prev_layer not in stage_full_attn_set
+            ):
+                self._prefetch_full_attn_before_self_attn[prev_layer] = layer_id
+            else:
+                self._prefetch_full_attn_before_self_attn[layer_id] = layer_id
+        # Under zero-SM copy-engine DMA prefetch, trigger the stage's first DSA
+        # layer right after start_layer's CP AllGather fence (when start_layer
+        # precedes it), and trigger each subsequent DSA layer right after the
+        # preceding DSA layer's attention finishes (overlapping across MegaMoE
+        # and all intervening KDA layers).
+        self._zero_sm_prefetch_before_self_attn: dict[int, int] = {}
+        if stage_full_attn_layers and stage_full_attn_layers[0] > self.start_layer:
+            self._zero_sm_prefetch_before_self_attn[self.start_layer] = (
+                stage_full_attn_layers[0]
+            )
+        self._zero_sm_prefetch_after_self_attn: dict[int, int] = {
+            stage_full_attn_layers[idx]: stage_full_attn_layers[idx + 1]
+            for idx in range(len(stage_full_attn_layers) - 1)
+        }
 
     def forward(
         self,
@@ -3506,6 +3573,15 @@ class KimiK3LinearModel(nn.Module):
                         aux_hidden_states
                         if captures_at_input and i - 1 in captures
                         else None
+                    ),
+                    prefetch_full_attention_layer_id=(
+                        self._prefetch_full_attn_before_self_attn.get(i)
+                    ),
+                    zero_sm_prefetch_before_self_attn_id=(
+                        self._zero_sm_prefetch_before_self_attn.get(i)
+                    ),
+                    zero_sm_prefetch_after_self_attn_id=(
+                        self._zero_sm_prefetch_after_self_attn.get(i)
                     ),
                 )
             if (

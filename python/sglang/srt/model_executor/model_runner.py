@@ -110,6 +110,9 @@ from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.dsa_cache_layer_split import (
+    layer_split_active_pages_scope,
+)
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
@@ -2167,36 +2170,41 @@ class ModelRunner:
             if dwdp_mgr is not None:
                 dwdp_mgr.prefetch_first_layers()
 
-            if (
-                forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
-                and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
-                and self.prefill_cuda_graph_runner is not None
-                and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
-                and forward_batch.token_indices_to_pool is None
-                and _prefill_cuda_graph_allows_context_parallel(
-                    self.prefill_cuda_graph_runner, forward_batch
-                )
+            with layer_split_active_pages_scope(
+                self.token_to_kv_pool, self.req_to_token_pool, forward_batch
             ):
-                # Prefill cuda graph (piecewise).
-                kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
-                category = (
-                    "target_verify"
-                    if forward_batch.forward_mode.is_target_verify()
-                    else "extend"
-                )
-                # TODO: the timing here is too broad -- it also includes
-                # load_batch time. Move it into the prefill cuda graph runner
-                # to capture only the model.forward part.
-                with device_timer_ctx(self.device_timer, category):
-                    ret = self.prefill_cuda_graph_runner.execute(
-                        forward_batch, **kwargs
+                if (
+                    forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
+                    and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
+                    and self.prefill_cuda_graph_runner is not None
+                    and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
+                    and forward_batch.token_indices_to_pool is None
+                    and _prefill_cuda_graph_allows_context_parallel(
+                        self.prefill_cuda_graph_runner, forward_batch
                     )
-                can_run_graph = True
-            else:
-                # Eager: decode / extend / idle dispatched inside the runner.
-                ret = self.eager_runner.execute(
-                    forward_batch, pp_proxy_tensors=pp_proxy_tensors
-                )
+                ):
+                    # Prefill cuda graph (piecewise).
+                    kwargs = self._extend_forward_kwargs(
+                        forward_batch, pp_proxy_tensors
+                    )
+                    category = (
+                        "target_verify"
+                        if forward_batch.forward_mode.is_target_verify()
+                        else "extend"
+                    )
+                    # TODO: the timing here is too broad -- it also includes
+                    # load_batch time. Move it into the prefill cuda graph runner
+                    # to capture only the model.forward part.
+                    with device_timer_ctx(self.device_timer, category):
+                        ret = self.prefill_cuda_graph_runner.execute(
+                            forward_batch, **kwargs
+                        )
+                    can_run_graph = True
+                else:
+                    # Eager: decode / extend / idle dispatched inside the runner.
+                    ret = self.eager_runner.execute(
+                        forward_batch, pp_proxy_tensors=pp_proxy_tensors
+                    )
 
             if (
                 forward_batch.global_num_tokens_cpu is not None

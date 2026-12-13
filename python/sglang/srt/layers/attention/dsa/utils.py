@@ -13,8 +13,10 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 from sglang.srt.layers.dp_attention import DpPaddingMode, dp_slot_in
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -312,23 +314,175 @@ def dsa_use_prefill_cp(forward_batch, dsa_enable_prefill_cp=None):
         return False
 
 
+def _pool_prefetch_kv_buffer():
+    pool = get_token_to_kv_pool()
+    if hasattr(pool, "layer_shard_enabled") and not pool.layer_shard_enabled:
+        return None
+    return getattr(pool, "prefetch_kv_buffer", None)
+
+
+def _pool_finalize_pending_broadcasts():
+    pool = get_token_to_kv_pool()
+    if hasattr(pool, "layer_shard_enabled") and not pool.layer_shard_enabled:
+        return None
+    return getattr(pool, "finalize_pending_broadcasts", None)
+
+
+def _pool_uses_zero_sm_prefetch() -> bool:
+    pool = get_token_to_kv_pool()
+    if hasattr(pool, "layer_shard_enabled") and not pool.layer_shard_enabled:
+        return False
+    if getattr(pool, "layer_transfer_counter", None) is not None:
+        return False
+    return bool(getattr(pool, "uses_zero_sm_prefetch", False))
+
+
+def _is_stream_capturing() -> bool:
+    return bool(
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    )
+
+
+@eager_on_graph
+def _eager_prefetch_next_full_attention_kv(
+    next_full_attention_layer_id: int,
+) -> None:
+    forward_batch = get_forward_batch()
+    if not dsa_use_prefill_cp(forward_batch):
+        return
+    prefetch_kv_buffer = _pool_prefetch_kv_buffer()
+    if prefetch_kv_buffer is not None:
+        prefetch_kv_buffer(next_full_attention_layer_id)
+
+
+@eager_on_graph
+def _eager_prefetch_next_full_attention_kv_zero_sm(
+    next_full_attention_layer_id: int,
+) -> None:
+    if not _pool_uses_zero_sm_prefetch():
+        return
+    forward_batch = get_forward_batch()
+    if not dsa_use_prefill_cp(forward_batch):
+        return
+    prefetch_kv_buffer = _pool_prefetch_kv_buffer()
+    if prefetch_kv_buffer is not None:
+        prefetch_kv_buffer(next_full_attention_layer_id)
+
+
+@eager_on_graph
+def _eager_finalize_layer_split_prefetch(for_dsa_consume: bool = False) -> None:
+    if not for_dsa_consume and _pool_uses_zero_sm_prefetch():
+        return
+    if for_dsa_consume and not _pool_uses_zero_sm_prefetch():
+        return
+    forward_batch = get_forward_batch()
+    if not dsa_use_prefill_cp(forward_batch):
+        return
+    finalize = _pool_finalize_pending_broadcasts()
+    if finalize is not None:
+        finalize()
+
+
 def maybe_prefetch_next_full_attention_kv(
     forward_batch: "ForwardBatch",
     next_full_attention_layer_id: Optional[int],
 ) -> None:
-    """Prefetch (owner-broadcast) the next layer's DSA KV under layer split.
+    """Prefetch (owner-broadcast or zero-SM DMA) the next layer's DSA KV under layer split.
 
     No-op unless the current batch runs DSA prefill-CP and the active KV pool is
     a layer-sharded pool exposing ``prefetch_kv_buffer`` (i.e.
-    ``LayerSplitDSATokenToKVPool``). Kicking the broadcast off one layer ahead
-    overlaps it with the current layer's attention compute.
+    ``LayerSplitDSATokenToKVPool``). Kicking the prefetch off ahead of the DSA
+    layer overlaps it with preceding compute.
+
+    Under Breakable CUDA Graph (BCG), the prefetch runs as an ``@eager_on_graph``
+    break so capture never forks an unjoined side stream and replay prefetches
+    the live batch's active prefix pages across captured segments.
     """
-    if next_full_attention_layer_id is None or not dsa_use_prefill_cp(forward_batch):
+    if next_full_attention_layer_id is None:
+        return
+    prefetch_kv_buffer = _pool_prefetch_kv_buffer()
+    if prefetch_kv_buffer is None:
         return
 
-    prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
-    if prefetch_kv_buffer is not None:
-        prefetch_kv_buffer(next_full_attention_layer_id)
+    if is_in_breakable_cuda_graph():
+        _eager_prefetch_next_full_attention_kv(next_full_attention_layer_id)
+        return
+
+    if not dsa_use_prefill_cp(forward_batch) or _is_stream_capturing():
+        return
+    prefetch_kv_buffer(next_full_attention_layer_id)
+
+
+def maybe_prefetch_next_full_attention_kv_zero_sm(
+    forward_batch: "ForwardBatch",
+    next_full_attention_layer_id: Optional[int],
+) -> None:
+    """Kick off early multi-layer layer-split prefetch when zero-SM copy-engine DMA is active.
+
+    No-op when the pool uses NCCL broadcast (which cannot overlap MegaMoE without
+    risking SM residency deadlock).
+    """
+    if next_full_attention_layer_id is None or not _pool_uses_zero_sm_prefetch():
+        return
+    prefetch_kv_buffer = _pool_prefetch_kv_buffer()
+    if prefetch_kv_buffer is None:
+        return
+
+    if is_in_breakable_cuda_graph():
+        _eager_prefetch_next_full_attention_kv_zero_sm(next_full_attention_layer_id)
+        return
+
+    if not dsa_use_prefill_cp(forward_batch) or _is_stream_capturing():
+        return
+    prefetch_kv_buffer(next_full_attention_layer_id)
+
+
+def maybe_finalize_layer_split_prefetch(
+    forward_batch: "ForwardBatch",
+    *,
+    for_dsa_consume: bool = False,
+) -> None:
+    """Join in-flight layer-split prefix prefetch on the current stream.
+
+    When ``for_dsa_consume=False`` (pre-collective join before RS / MegaMoE),
+    this is a no-op under zero-SM copy-engine DMA so DMA can continue
+    overlapping across KDA + MegaMoE layers. When ``for_dsa_consume=True``
+    (at the start of a DSA layer's attention, before CP AllGather and partial
+    tail-page writes), joins zero-SM DMA so every non-owner finishes reading
+    cached prefix pages before the owner writes new tokens.
+
+    Preserves prefetched remote layer IDs so the upcoming DSA layer reuses the
+    remote scratch buffers without re-transferring. Under Breakable CUDA Graph
+    (BCG), executes as an ``@eager_on_graph`` break matching
+    ``maybe_prefetch_next_full_attention_kv``.
+    """
+    finalize = _pool_finalize_pending_broadcasts()
+    if finalize is None:
+        return
+
+    if is_in_breakable_cuda_graph():
+        # Always emit the pre-collective (`for_dsa_consume=False`) eager break
+        # during Breakable CUDA Graph capture even if `_pool_uses_zero_sm_prefetch()`
+        # is currently True: controllers such as HiCache/FlexKV register
+        # `layer_transfer_counter` after `init_cuda_graphs()`, switching replay
+        # from zero-SM DMA to NCCL broadcast on `kv_broadcast_stream`. Omitting
+        # this break allows 32-CTA NCCL broadcast to overlap whole-grid
+        # cooperative kernels (e.g. 146-CTA MegaMoE) and deadlock on SM
+        # residency. At replay time `_eager_finalize_layer_split_prefetch`
+        # re-checks `_pool_uses_zero_sm_prefetch()` dynamically.
+        if not for_dsa_consume or _pool_uses_zero_sm_prefetch():
+            _eager_finalize_layer_split_prefetch(for_dsa_consume)
+        return
+
+    zero_sm = _pool_uses_zero_sm_prefetch()
+    if not for_dsa_consume and zero_sm:
+        return
+    if for_dsa_consume and not zero_sm:
+        return
+
+    if not dsa_use_prefill_cp(forward_batch) or _is_stream_capturing():
+        return
+    finalize()
 
 
 def fp8_mqa_logits_ceil_to_ue8m0(x: torch.Tensor) -> torch.Tensor:

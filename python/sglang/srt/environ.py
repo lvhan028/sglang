@@ -2324,6 +2324,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # Disable zero-SM CUDA-IPC copy-engine DMA prefetch in LayerSplitDSATokenToKVPool
+    # (falls back to dedicated NCCL broadcast stream).
+    SGLANG_DISABLE_DSA_LAYER_SPLIT_DMA = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)

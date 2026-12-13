@@ -340,6 +340,10 @@ class CommonKVManager(BaseKVManager):
     # every CP rank, but GDN/QSA/PLE state and aux only from its rank-matched
     # one (see _is_request_peer).
     kv_shard_state_peer_only: bool = False
+    # DSA cache layer split under CP-TP group sharing: decode pulls DSA KV and
+    # indexer layers from every CP rank, while Mamba/linear-attention state and
+    # aux travel only from the matching TP head-shard peer(s).
+    layer_split_state_peer_only: bool = False
 
     # Used by decode when the prefill reported Failed without a reason frame.
     DEFAULT_PREFILL_FAILURE_REASON = (
@@ -436,6 +440,13 @@ class CommonKVManager(BaseKVManager):
             self.kv_shard_size > 1
             and cp_tp_group_sharing
             and StateType.QSA_COMPRESSED in args.state_types
+        )
+        # DSA layer split under CP-TP group sharing: every prefill rank owns a
+        # distinct subset of DSA layers (sent to every decode rank) and one TP
+        # head shard of Mamba/linear-attention state (sent only to its matching
+        # decode TP peer(s), along with aux).
+        self.layer_split_state_peer_only = (
+            get_parallel().enable_dsa_cache_layer_split and cp_tp_group_sharing
         )
 
         # bind zmq socket
@@ -595,6 +606,43 @@ class CommonKVManager(BaseKVManager):
         attention-TP width before matching the GDN head shard.
         """
         return dst_tp_rank % self.state_tp_size == self.kv_args.engine_rank
+
+    def _is_layer_split_mamba_peer(
+        self, dst_tp_rank: int, dst_attn_tp_size: int
+    ) -> bool:
+        """Whether this prefill TP rank owns the Mamba/linear-attention head
+        shard needed by decode global TP rank ``dst_tp_rank`` under DSA layer
+        split with CP-TP group sharing."""
+        src_rank = self.kv_args.engine_rank % self.state_tp_size
+        dst_rank = dst_tp_rank % dst_attn_tp_size
+        if dst_attn_tp_size == self.state_tp_size:
+            return dst_rank == src_rank
+        if dst_attn_tp_size > self.state_tp_size:
+            if dst_attn_tp_size % self.state_tp_size != 0:
+                raise RuntimeError(
+                    "DSA cache layer split with CP-TP group sharing requires "
+                    f"decode attn_tp_size ({dst_attn_tp_size}) to be divisible "
+                    f"by prefill state_tp_size ({self.state_tp_size})."
+                )
+            return dst_rank // (dst_attn_tp_size // self.state_tp_size) == src_rank
+        if self.state_tp_size % dst_attn_tp_size != 0:
+            raise RuntimeError(
+                "DSA cache layer split with CP-TP group sharing requires "
+                f"prefill state_tp_size ({self.state_tp_size}) to be divisible "
+                f"by decode attn_tp_size ({dst_attn_tp_size})."
+            )
+        return src_rank // (self.state_tp_size // dst_attn_tp_size) == dst_rank
+
+    def _is_layer_split_aux_peer(
+        self, dst_tp_rank: int, dst_attn_tp_size: int
+    ) -> bool:
+        """Elect exactly one prefill TP rank per PP stage to write aux data to
+        decode global TP rank ``dst_tp_rank``."""
+        src_rank = self.kv_args.engine_rank % self.state_tp_size
+        dst_rank = dst_tp_rank % dst_attn_tp_size
+        if dst_attn_tp_size >= self.state_tp_size:
+            return self._is_layer_split_mamba_peer(dst_tp_rank, dst_attn_tp_size)
+        return src_rank == dst_rank * (self.state_tp_size // dst_attn_tp_size)
 
     def _kv_shard_peer_mismatch(self, dst_attn_tp_size: int) -> Optional[str]:
         """Why a decode peer cannot pair with this prefill, if it cannot. Every
@@ -1648,6 +1696,15 @@ class CommonKVManager(BaseKVManager):
                 "KV cache sharding requires equal prefill/decode attn TP "
                 f"sizes, got prefill={info.attn_tp_size} decode={self.attn_tp_size}"
             )
+            target_tp_rank = None
+            target_tp_ranks = list(range(info.attn_tp_size))
+            required_dst_info_num = self.attn_tp_size
+            required_prefill_response_num = info.attn_tp_size
+        elif info.attn_cp_size == 1 and getattr(
+            info, "enable_dsa_cache_layer_split", False
+        ):
+            # DSA layers are split across the registered TP (CP-TP shared) ranks:
+            # every decode rank pulls its token slice of every layer from all of them.
             target_tp_rank = None
             target_tp_ranks = list(range(info.attn_tp_size))
             required_dst_info_num = self.attn_tp_size

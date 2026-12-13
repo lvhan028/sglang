@@ -2862,6 +2862,31 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        if extra_args.get("use_dsa") and not self.is_draft_worker:
+            from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
+
+            (
+                dsa_cp_layer_shard_rank,
+                dsa_cp_layer_shard_size,
+            ) = get_glm_dsa_cp_layer_shard_info(self)
+            if dsa_cp_layer_shard_rank is not None:
+                if get_memory().enable_hisparse or self.kv_shard_rank is not None:
+                    raise ValueError(
+                        "DSA cache layer split cannot combine with HiSparse or "
+                        "KV cache sharding."
+                    )
+                reject_out_of_tree_path(
+                    current_platform, subsystem="the CP layer-split DSA KV pool"
+                )
+                from sglang.srt.mem_cache.dsa_cache_layer_split import (
+                    LayerSplitDSATokenToKVPool,
+                )
+
+                full_pool_class = partial(
+                    LayerSplitDSATokenToKVPool,
+                    layer_shard_rank=dsa_cp_layer_shard_rank,
+                    layer_shard_size=dsa_cp_layer_shard_size,
+                )
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )

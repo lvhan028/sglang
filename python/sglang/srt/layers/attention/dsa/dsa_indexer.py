@@ -778,7 +778,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if is_cp_active(forward_batch) or forward_batch.attn_cp_metadata is not None:
             return False
         # Layer-split needs a no-write fused mode for non-owners; fall back.
-        return not hasattr(get_token_to_kv_pool(), "_is_layer_owned")
+        return not getattr(get_token_to_kv_pool(), "layer_shard_enabled", False)
 
     def _aiter_fused_fp8_rope_caches(
         self, device: torch.device, dtype: torch.dtype
@@ -1211,16 +1211,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return
         pool = get_token_to_kv_pool()
         page_size = pool.index_page_size
-        if hasattr(pool, "invalidate_index_buffer_for_layer"):
-            pool.invalidate_index_buffer_for_layer(layer_id)
-        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
-            return
+        write_buf = None
+        if getattr(pool, "layer_shard_enabled", False) and hasattr(
+            pool, "prepare_index_k_write_buffer"
+        ):
+            write_buf = pool.prepare_index_k_write_buffer(layer_id)
+            if write_buf is None:
+                return
+        else:
+            if hasattr(pool, "invalidate_index_buffer_for_layer"):
+                pool.invalidate_index_buffer_for_layer(layer_id)
+            if (
+                getattr(pool, "layer_shard_enabled", False)
+                and hasattr(pool, "_is_layer_owned")
+                and not pool._is_layer_owned(layer_id)
+            ):
+                return
         if (
             not _is_fp8_fnuz
             and out_cache_loc is not None
             and not dsa_shards_index_k()
             and can_use_dsa_fused_store(torch.bfloat16, out_cache_loc.dtype, page_size)
         ):
+            if write_buf is not None:
+                fused_k_indexer_norm_rope_store(
+                    key_raw,
+                    write_buf,
+                    out_cache_loc,
+                    self.k_norm.weight,
+                    self.k_norm.bias,
+                    self.k_norm.variance_epsilon,
+                    self._indexer_cos_sin_cache,
+                    positions,
+                    page_size,
+                    hadamard=self.fused_indexer_hadamard,
+                    neox_style=self.is_neox_style,
+                )
+                return
             for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
                 fused_k_indexer_norm_rope_store(
                     key_raw if rows is None else key_raw.index_select(0, rows),
@@ -2352,12 +2379,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             out_cache_loc = forward_batch.out_cache_loc
 
         pool = get_token_to_kv_pool()
-        if hasattr(pool, "invalidate_index_buffer_for_layer"):
-            pool.invalidate_index_buffer_for_layer(layer_id)
-        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
-            return
+        write_buf = None
+        if getattr(pool, "layer_shard_enabled", False) and hasattr(
+            pool, "prepare_index_k_write_buffer"
+        ):
+            write_buf = pool.prepare_index_k_write_buffer(layer_id)
+            if write_buf is None:
+                return
+        else:
+            if hasattr(pool, "invalidate_index_buffer_for_layer"):
+                pool.invalidate_index_buffer_for_layer(layer_id)
+            if (
+                getattr(pool, "layer_shard_enabled", False)
+                and hasattr(pool, "_is_layer_owned")
+                and not pool._is_layer_owned(layer_id)
+            ):
+                return
         self._write_index_k_cache(
-            forward_batch, pool, layer_id, key, act_quant, out_cache_loc
+            forward_batch,
+            pool,
+            layer_id,
+            key,
+            act_quant,
+            out_cache_loc,
+            write_buf=write_buf,
         )
 
     def _write_index_k_cache(
@@ -2368,6 +2413,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         key: torch.Tensor,
         act_quant,
         out_cache_loc: torch.Tensor,
+        *,
+        write_buf: Optional[torch.Tensor] = None,
     ) -> None:
         dcp_size, dcp_rank = _index_k_dcp()
         if (
@@ -2389,6 +2436,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     pool.index_page_size,
                     dcp_size=dcp_size,
                     dcp_rank=dcp_rank,
+                )
+            elif write_buf is not None:
+                fused_store_index_k_cache(
+                    key,
+                    write_buf,
+                    out_cache_loc,
+                    pool.index_page_size,
                 )
             else:
                 for buf, loc, rows in _index_k_write_targets(

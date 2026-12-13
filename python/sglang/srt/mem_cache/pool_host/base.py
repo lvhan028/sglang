@@ -356,13 +356,15 @@ def host_memory_preflight(
     )
 
 
-def sync_fixed_hicache_size(size: int, host_size: int) -> int:
-    """Sync fixed-size HiCache token capacity across PP ranks.
+def sync_fixed_hicache_size(size: int, host_size: float) -> int:
+    """Sync fixed-size HiCache token capacity across TP and PP ranks.
 
-    A fixed --hicache-size is specified in GB, but each PP stage may have a
-    different bytes/token because it owns different layers. Use the global
-    minimum token capacity within the PP group so all stages expose the same
-    host-cache capacity.
+    A fixed --hicache-size is specified in GB, but different PP stages or
+    layer-sharded TP/CP ranks may have different bytes/token (or budget
+    splits) because they own different numbers of layers. Use the global
+    minimum token capacity across both the TP and PP groups so every rank
+    exposes the same host-cache capacity and makes identical eviction
+    decisions.
     Ratio-based sizing already derives from the synced device pool size.
     """
     if host_size <= 0 or not torch.distributed.is_available():
@@ -371,22 +373,34 @@ def sync_fixed_hicache_size(size: int, host_size: int) -> int:
     if not torch.distributed.is_initialized():
         return size
 
-    try:
-        from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_parallel
 
-        pp_group = get_parallel().pp_group
-    except RuntimeError:
-        return size
+    parallel = get_parallel()
+    groups = []
+    for attr in ("tp_group", "pp_group"):
+        try:
+            group = getattr(parallel, attr)
+        except RuntimeError:
+            continue
+        if group is not None and group.world_size > 1:
+            groups.append(group)
 
-    if pp_group.world_size <= 1:
+    if not groups:
         return size
 
     tensor = torch.tensor(size, dtype=torch.int64)
-    torch.distributed.all_reduce(
-        tensor,
-        op=torch.distributed.ReduceOp.MIN,
-        group=pp_group.cpu_group,
-    )
+    seen_cpu_groups = set()
+    for group in groups:
+        cpu_group = group.cpu_group
+        if cpu_group is not None:
+            if cpu_group in seen_cpu_groups:
+                continue
+            seen_cpu_groups.add(cpu_group)
+        torch.distributed.all_reduce(
+            tensor,
+            op=torch.distributed.ReduceOp.MIN,
+            group=cpu_group,
+        )
     synced_size = int(tensor.item())
 
     if synced_size != size:

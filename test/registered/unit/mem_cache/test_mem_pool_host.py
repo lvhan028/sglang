@@ -42,7 +42,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     get_mha_host_pool_cls,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1734,6 +1734,278 @@ class TestMambaXpuBackupDispatch(CustomTestCase):
         draft = _mamba_state(layers=1, slots=self.SLOTS)
         _, sources = self._backup((draft,), chunk_bytes=1)
         self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 1)] * 6)
+
+
+class TestSyncFixedHiCacheSize(CustomTestCase):
+    """Fixed --hicache-size capacity must agree across both TP and PP ranks."""
+
+    def test_noop_when_non_positive_or_dist_uninitialized(self):
+        tp_group = SimpleNamespace(world_size=4, cpu_group="tp_cpu")
+        pp_group = SimpleNamespace(world_size=2, cpu_group="pp_cpu")
+        with (
+            get_parallel().override(tp_group=tp_group, pp_group=pp_group),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ),
+            unittest.mock.patch.object(torch.distributed, "all_reduce") as mock_ar,
+        ):
+            self.assertEqual(base.sync_fixed_hicache_size(1234, 0), 1234)
+            self.assertEqual(base.sync_fixed_hicache_size(1234, -1), 1234)
+            mock_ar.assert_not_called()
+
+        with (
+            get_parallel().override(tp_group=tp_group, pp_group=pp_group),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=False
+            ),
+            unittest.mock.patch.object(torch.distributed, "all_reduce") as mock_ar,
+        ):
+            self.assertEqual(base.sync_fixed_hicache_size(1234, 240), 1234)
+            mock_ar.assert_not_called()
+
+    def test_reduces_across_tp_only_pp_only_and_tp_plus_pp(self):
+        # Asymmetric 2x4 grid mirroring PP=2 (47,46) x TP=4 (2/3/4 DSA layers).
+        per_rank_sizes = [
+            [53_200, 46_400, 46_400, 49_000],  # PP0: TP0..3
+            [35_040, 38_900, 38_900, 40_720],  # PP1: TP0..3
+        ]
+
+        # 1) PP=1, TP=4: must still reduce across tp_group.
+        pp_singleton = SimpleNamespace(world_size=1, cpu_group="pp_single")
+        tp_cpu = object()
+        tp_group = SimpleNamespace(world_size=4, cpu_group=tp_cpu)
+        tp_calls = []
+
+        def fake_tp_only(tensor, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            tp_calls.append(group)
+            tensor.fill_(min(per_rank_sizes[0]))
+
+        with (
+            get_parallel().override(tp_group=tp_group, pp_group=pp_singleton),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ),
+            unittest.mock.patch.object(
+                torch.distributed, "all_reduce", side_effect=fake_tp_only
+            ),
+        ):
+            synced = base.sync_fixed_hicache_size(per_rank_sizes[0][0], 220)
+            self.assertEqual(synced, 46_400)
+            self.assertEqual(tp_calls, [tp_cpu])
+
+        # 2) PP=2, TP=1: reduces across pp_group only.
+        tp_singleton = SimpleNamespace(world_size=1, cpu_group="tp_single")
+        pp_cpu = object()
+        pp_group = SimpleNamespace(world_size=2, cpu_group=pp_cpu)
+        pp_calls = []
+
+        def fake_pp_only(tensor, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            pp_calls.append(group)
+            tensor.fill_(min(per_rank_sizes[0][0], per_rank_sizes[1][0]))
+
+        with (
+            get_parallel().override(tp_group=tp_singleton, pp_group=pp_group),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ),
+            unittest.mock.patch.object(
+                torch.distributed, "all_reduce", side_effect=fake_pp_only
+            ),
+        ):
+            synced = base.sync_fixed_hicache_size(per_rank_sizes[0][0], 220)
+            self.assertEqual(synced, 35_040)
+            self.assertEqual(pp_calls, [pp_cpu])
+
+        # 3) PP=2, TP=4: every (pp, tp) rank converges to the 2D global MIN.
+        stage_min = [min(row) for row in per_rank_sizes]
+        global_min = min(stage_min)
+        for pp_rank in range(2):
+            for tp_rank in range(4):
+                tp_tag = f"tp_pp{pp_rank}"
+                pp_tag = f"pp_tp{tp_rank}"
+                seen_groups = []
+
+                def fake_2d(tensor, op, group, _pp=pp_rank, _tp_tag=tp_tag, _pp_tag=pp_tag):
+                    self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+                    seen_groups.append(group)
+                    if group == _tp_tag:
+                        tensor.fill_(min(int(tensor.item()), stage_min[_pp]))
+                    elif group == _pp_tag:
+                        tensor.fill_(min(int(tensor.item()), global_min))
+                    else:
+                        raise AssertionError(f"Unexpected group {group!r}")
+
+                with (
+                    get_parallel().override(
+                        tp_group=SimpleNamespace(world_size=4, cpu_group=tp_tag),
+                        pp_group=SimpleNamespace(world_size=2, cpu_group=pp_tag),
+                    ),
+                    unittest.mock.patch.object(
+                        torch.distributed, "is_initialized", return_value=True
+                    ),
+                    unittest.mock.patch.object(
+                        torch.distributed, "all_reduce", side_effect=fake_2d
+                    ),
+                ):
+                    synced = base.sync_fixed_hicache_size(
+                        per_rank_sizes[pp_rank][tp_rank], 220.0
+                    )
+                    self.assertEqual(synced, global_min)
+                    self.assertEqual(seen_groups, [tp_tag, pp_tag])
+
+    def test_handles_uninitialized_or_none_group_gracefully(self):
+        tp_cpu = object()
+        calls = []
+
+        def fake_reduce(tensor, op, group):
+            calls.append(group)
+            tensor.fill_(min(int(tensor.item()), 1024))
+
+        with (
+            get_parallel().override(
+                tp_group=SimpleNamespace(world_size=4, cpu_group=tp_cpu),
+                pp_group=None,
+            ),
+            unittest.mock.patch.object(
+                torch.distributed, "is_initialized", return_value=True
+            ),
+            unittest.mock.patch.object(
+                torch.distributed, "all_reduce", side_effect=fake_reduce
+            ),
+        ):
+            self.assertEqual(base.sync_fixed_hicache_size(2048, 100), 1024)
+            self.assertEqual(calls, [tp_cpu])
+
+    def test_asymmetric_layer_split_mla_and_mamba_host_pools_converge(self):
+        """Simulate PP=2 x TP=4 asymmetric DSA layer ownership (4/3/3/2) with
+        fixed host_size: both MLA KV and Mamba host pools must converge to one
+        identical token/slot capacity across all 8 ranks."""
+        # Layer counts per (pp_rank, tp_rank): asymmetric across both TP and PP.
+        dsa_layers_grid = [
+            [3, 3, 3, 2],  # PP0: 11 DSA layers
+            [4, 3, 3, 2],  # PP1: 12 DSA layers
+        ]
+        mamba_layers_per_pp = [4, 3]
+        page_size = 4
+        device_kv_tokens = 16
+        device_mamba_slots = 4
+        kv_dim = 8
+        total_hicache_gb = 1e-4  # 100 KB budget for tiny CPU test pools
+
+        def _mla_size_per_token(n_layers: int) -> int:
+            return kv_dim * torch.float16.itemsize * n_layers
+
+        mamba_per_pp_buffers = [
+            _mamba_state(layers=n_layers, slots=device_mamba_slots)
+            for n_layers in mamba_layers_per_pp
+        ]
+
+        # Compute per-rank split budgets exactly like build_hybrid_mamba_stack.
+        kv_raw = [[0] * 4 for _ in range(2)]
+        mamba_raw = [[0] * 4 for _ in range(2)]
+        kv_budgets = [[0.0] * 4 for _ in range(2)]
+        mamba_budgets = [[0.0] * 4 for _ in range(2)]
+        for pp in range(2):
+            m_info = mamba_per_pp_buffers[pp]
+            m_slot_bytes = (
+                m_info.temporal[0, 0].nbytes + m_info.conv[0][0, 0].nbytes
+            ) * mamba_layers_per_pp[pp]
+            m_dev_bytes = m_slot_bytes * device_mamba_slots
+            for tp in range(4):
+                kv_tok_bytes = _mla_size_per_token(dsa_layers_grid[pp][tp])
+                kv_dev_bytes = kv_tok_bytes * device_kv_tokens
+                tot = kv_dev_bytes + m_dev_bytes
+                kv_budgets[pp][tp] = total_hicache_gb * kv_dev_bytes / tot
+                mamba_budgets[pp][tp] = total_hicache_gb * m_dev_bytes / tot
+                kv_raw[pp][tp] = int(kv_budgets[pp][tp] * 1e9 // kv_tok_bytes)
+                mamba_raw[pp][tp] = int(mamba_budgets[pp][tp] * 1e9 // m_slot_bytes)
+
+        # Verify the inputs actually diverge across TP ranks before sync.
+        self.assertGreater(len(set(kv_raw[1])), 1)
+        self.assertGreater(len(set(mamba_raw[1])), 1)
+
+        def _run_pool_grid(raw_grid, build_fn):
+            stage_mins = [min(row) for row in raw_grid]
+            global_min = min(stage_mins)
+            results = []
+            for pp in range(2):
+                for tp in range(4):
+                    tp_tag = f"tp_{pp}"
+                    pp_tag = f"pp_{tp}"
+
+                    def fake_ar(tensor, op, group, _pp=pp, _tp_tag=tp_tag, _pp_tag=pp_tag):
+                        if group == _tp_tag:
+                            tensor.fill_(min(int(tensor.item()), stage_mins[_pp]))
+                        elif group == _pp_tag:
+                            tensor.fill_(min(int(tensor.item()), global_min))
+                        else:
+                            raise AssertionError(f"Unexpected group {group!r}")
+
+                    with (
+                        get_parallel().override(
+                            tp_group=SimpleNamespace(world_size=4, cpu_group=tp_tag),
+                            pp_group=SimpleNamespace(world_size=2, cpu_group=pp_tag),
+                        ),
+                        unittest.mock.patch.object(
+                            torch.distributed, "is_initialized", return_value=True
+                        ),
+                        unittest.mock.patch.object(
+                            torch.distributed, "all_reduce", side_effect=fake_ar
+                        ),
+                    ):
+                        results.append(build_fn(pp, tp))
+            return results, global_min
+
+        def _build_mla(pp, tp):
+            n_layers = dsa_layers_grid[pp][tp]
+            alloc = MLAHostAllocation(
+                dtype=torch.float16,
+                kv_lora_rank=6,
+                qk_rope_head_dim=2,
+                kv_cache_dim=kv_dim,
+                size_per_token=_mla_size_per_token(n_layers),
+            )
+            host = MLATokenToKVPoolHost(
+                alloc,
+                host_to_device_ratio=2.0,
+                host_size=kv_budgets[pp][tp],
+                page_size=page_size,
+                layout="page_first_direct",
+                pin_memory=False,
+                device_capacity_tokens=device_kv_tokens,
+                start_layer=0,
+                end_layer=n_layers,
+                target_layer_num=n_layers,
+            )
+            return (host.size, host.page_num)
+
+        def _build_mamba(pp, tp):
+            host = MambaPoolHost(
+                mamba_per_pp_buffers[pp],
+                host_to_device_ratio=2.0,
+                host_size=mamba_budgets[pp][tp],
+                device_capacity=device_mamba_slots,
+                layout="page_first_direct",
+                pin_memory=False,
+            )
+            try:
+                return (host.size, host.page_num)
+            finally:
+                host.destroy()
+
+        mla_results, mla_global_min = _run_pool_grid(kv_raw, _build_mla)
+        expected_mla_pages = mla_global_min // page_size + 1
+        self.assertEqual(
+            set(mla_results), {(expected_mla_pages * page_size, expected_mla_pages)}
+        )
+
+        mamba_results, mamba_global_min = _run_pool_grid(mamba_raw, _build_mamba)
+        expected_mamba_pages = mamba_global_min + 1
+        self.assertEqual(
+            set(mamba_results), {(expected_mamba_pages, expected_mamba_pages)}
+        )
 
 
 if __name__ == "__main__":

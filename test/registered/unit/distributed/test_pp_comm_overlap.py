@@ -241,6 +241,60 @@ class TestPPCommOverlap(CustomTestCase):
             torch.testing.assert_close(proxy.tensors["hidden_states"], expected_gather)
             self.assertTrue(all(not queue for queue in mailboxes.values()))
 
+    def test_megamoe_fences_pp_comm_after_launch_event(self):
+        launch_event = object()
+        other_event = object()
+        comm_stream = Mock()
+        pp_group = Mock()
+        pp_group.is_last_rank = False
+        pp_group.send_tensor_dict.return_value = []
+        pp_group.recv_tensor_dict.return_value = {"__msg_type__": "proxy", "x": 1}
+
+        scheduler = _make_scheduler(
+            _pp_comm_needs_forward_fence=True,
+            launch_event=launch_event,
+            pp_comm_stream=None,
+            pp_comm_stream_ctx=nullcontext(),
+            pp_group=pp_group,
+            attn_tp_group=object(),
+            _pp_tensor_dict_inbox=defaultdict(deque),
+            device_module=SimpleNamespace(current_stream=lambda: comm_stream),
+        )
+
+        # Recv waits for launch_event before launching NCCL recv/all_gather.
+        scheduler._pp_recv_typed_dict("proxy")
+        self.assertEqual(comm_stream.wait_event.call_args_list, [call(launch_event)])
+        comm_stream.wait_event.reset_mock()
+
+        # Send with ready_event=None still waits for launch_event.
+        scheduler._pp_send_dict_to_next_stage({"v": 1}, msg_type="output")
+        self.assertEqual(comm_stream.wait_event.call_args_list, [call(launch_event)])
+        comm_stream.wait_event.reset_mock()
+
+        # Send with ready_event=launch_event does not double-wait.
+        scheduler._pp_send_dict_to_next_stage(
+            {"v": 1}, msg_type="proxy", ready_event=launch_event
+        )
+        self.assertEqual(comm_stream.wait_event.call_args_list, [call(launch_event)])
+        comm_stream.wait_event.reset_mock()
+
+        # Send with a different ready_event waits for both ready_event and launch_event.
+        scheduler._pp_send_dict_to_next_stage(
+            {"v": 1}, msg_type="output", ready_event=other_event
+        )
+        self.assertEqual(
+            comm_stream.wait_event.call_args_list,
+            [call(other_event), call(launch_event)],
+        )
+
+        # Eager proxy send still requires a forward fence under MegaMoE.
+        result = SimpleNamespace(
+            pp_hidden_states_proxy_tensors=SimpleNamespace(tensors={"h": 1}),
+            can_run_cuda_graph=False,
+        )
+        scheduler._pp_send_proxy_to_next_stage(result)
+        self.assertTrue(scheduler.send_proxy_requires_forward_fence)
+
 
 if __name__ == "__main__":
     unittest.main()

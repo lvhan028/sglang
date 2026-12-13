@@ -16,6 +16,7 @@ from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -365,6 +366,11 @@ class SchedulerPPMixin:
                         )
                     )
                 self._pp_commit_proxy_send_work()
+                if getattr(self, "_pp_comm_needs_forward_fence", False):
+                    self._pp_commit_comm_work(
+                        work=self.send_output_work,
+                        fence_next_forward=True,
+                    )
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
@@ -686,6 +692,15 @@ class SchedulerPPMixin:
         self.launch_event = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
+        # Cooperative MegaMoE kernels occupy nearly all SMs (e.g., 146/148 on
+        # B300). Launching PP NCCL collectives (up to 32 CTAs) concurrently on
+        # another stream can starve MegaMoE CTAs and trigger grid_sync/NVLink
+        # barrier deadlocks, so fence PP tensor send/recv behind launch_event.
+        self._pp_comm_needs_forward_fence = (
+            torch.cuda.is_available()
+            and str(getattr(self, "device", "")).startswith("cuda")
+            and get_moe_a2a_backend().is_megamoe()
+        )
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
@@ -892,7 +907,10 @@ class SchedulerPPMixin:
         Optional[GenerationBatchResult],
         Optional[torch.Event],
     ]:
-        self._pp_commit_comm_work(work=self.send_output_work)
+        self._pp_commit_comm_work(
+            work=self.send_output_work,
+            fence_next_forward=getattr(self, "_pp_comm_needs_forward_fence", False),
+        )
         (
             next_pp_outputs,
             next_batch_result,
@@ -1062,6 +1080,16 @@ class SchedulerPPMixin:
             tensor_dict[PP_ROUTED_EXPERTS_KEY] = result.routed_experts_output.topk
         return tensor_dict
 
+    def _pp_fence_comm_after_forward(
+        self: Scheduler,
+        already_waited_event: Optional[torch.Event] = None,
+    ) -> None:
+        if not getattr(self, "_pp_comm_needs_forward_fence", False):
+            return
+        launch_event = getattr(self, "launch_event", None)
+        if launch_event is not None and launch_event is not already_waited_event:
+            self.device_module.current_stream().wait_event(launch_event)
+
     def _pp_send_dict_to_next_stage(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
@@ -1080,6 +1108,7 @@ class SchedulerPPMixin:
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
                 self.device_module.current_stream().wait_event(ready_event)
+            self._pp_fence_comm_after_forward(already_waited_event=ready_event)
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
@@ -1109,7 +1138,9 @@ class SchedulerPPMixin:
                 msg_type="proxy",
                 ready_event=self.launch_event,
             )
-        self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+        self.send_proxy_requires_forward_fence = result.can_run_cuda_graph or getattr(
+            self, "_pp_comm_needs_forward_fence", False
+        )
 
     def _pp_recv_typed_dict(
         self: Scheduler,
@@ -1129,6 +1160,7 @@ class SchedulerPPMixin:
 
         while True:
             with self.pp_comm_stream_ctx:
+                self._pp_fence_comm_after_forward()
                 tensor_dict = self.pp_group.recv_tensor_dict(
                     all_gather_group=all_gather_group
                 )

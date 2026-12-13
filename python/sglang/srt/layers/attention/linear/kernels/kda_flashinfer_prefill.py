@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from itertools import accumulate
 from typing import TYPE_CHECKING, Optional
 
@@ -72,11 +73,14 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     """Execute KDA prefill; FlashInfer validates the tensor contract."""
 
     uses_state_checkpoints = True
-    # FlashInfer memoizes cu_seqlens host contents on tensor identity, but casts an
-    # int32 one to a new int64 tensor per call; one int64 tensor per forward hits it.
+    # FlashInfer memoizes cu_seqlens host contents on tensor identity (weakref +
+    # version), but casts an int32 one to a new int64 tensor per call; reusing
+    # an immutable int64 tensor across layers AND across repeated chunk shapes
+    # (e.g. single-sequence 24k chunks) hits FlashInfer's memo without DtoH.
     wants_int64_query_start_loc = True
     supports_track_state_snapshot = True
     supports_safe_gate = True
+    _CU_SEQLENS_CACHE_MAX_ENTRIES = 64
 
     def __init__(self):
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
@@ -88,6 +92,57 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
         self.prefill_graph_wrapper_cls = getattr(
             kda, "RecurrentKDAPrefillWrapper", None
         )
+        self._cu_seqlens_i64_cache: OrderedDict[
+            tuple[torch.device, tuple[int, ...]], torch.Tensor
+        ] = OrderedDict()
+
+    def resolve_query_start_loc_i64(
+        self,
+        forward_batch: ForwardBatch,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return a read-only int64 cu_seqlens tensor on ``query_start_loc.device``.
+
+        Reuses a cached immutable tensor keyed by host ``extend_seq_lens_cpu``
+        so FlashInfer's identity-keyed ``_cu_seqlens_contents`` memo hits
+        across forwards on repeated chunk shapes (eliminating the first-layer
+        synchronous DtoH that otherwise stalls PP1 behind SendRecv).
+        """
+        extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if (
+            query_start_loc is not None
+            and extend_lens is not None
+            and not torch.is_tensor(extend_lens)
+            and len(extend_lens) == forward_batch.batch_size
+            and getattr(forward_batch, "tbo_parent_token_range", None) is None
+            and query_start_loc.numel() == forward_batch.batch_size + 1
+            and not (
+                query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            cache = getattr(self, "_cu_seqlens_i64_cache", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._cu_seqlens_i64_cache = cache
+            cu_seqlens_cpu = tuple(
+                accumulate((int(length) for length in extend_lens), initial=0)
+            )
+            key = (query_start_loc.device, cu_seqlens_cpu)
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+            is_cuda = query_start_loc.is_cuda
+            tensor = torch.tensor(
+                cu_seqlens_cpu,
+                dtype=torch.int64,
+                pin_memory=is_cuda,
+            ).to(query_start_loc.device, non_blocking=is_cuda)
+            cache[key] = tensor
+            if len(cache) > self._CU_SEQLENS_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+            return tensor
+        return query_start_loc.to(torch.int64)
 
     def decode(self, *args, **kwargs):
         raise NotImplementedError("FlashInferKDAPrefillKernel is prefill-only")

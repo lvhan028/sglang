@@ -769,9 +769,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            self.forward_metadata.query_start_loc_i64 = (
-                self.forward_metadata.query_start_loc.to(torch.int64)
-            )
+            extend_kernel = self.kernel_dispatcher.extend_kernel
+            resolve_fn = getattr(extend_kernel, "resolve_query_start_loc_i64", None)
+            if resolve_fn is not None:
+                self.forward_metadata.query_start_loc_i64 = resolve_fn(
+                    forward_batch, self.forward_metadata.query_start_loc
+                )
+            else:
+                self.forward_metadata.query_start_loc_i64 = (
+                    self.forward_metadata.query_start_loc.to(torch.int64)
+                )
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
                 if self._has_cpu_prefill_track_metadata(forward_batch):

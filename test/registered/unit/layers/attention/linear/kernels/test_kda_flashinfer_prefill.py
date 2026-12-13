@@ -230,5 +230,122 @@ class TestKDAPrefillTrackMaskNoNonzero(CustomTestCase):
         )
 
 
+class TestFlashInferKDACuSeqlensCache(CustomTestCase):
+    def test_reuses_identical_int64_tensor_across_repeated_shapes(self):
+        from types import SimpleNamespace
+
+        kernel = FlashInferKDAPrefillKernel.__new__(FlashInferKDAPrefillKernel)
+        fb1 = SimpleNamespace(
+            batch_size=1,
+            extend_seq_lens_cpu=[24576],
+            tbo_parent_token_range=None,
+        )
+        fb2 = SimpleNamespace(
+            batch_size=1,
+            extend_seq_lens_cpu=[24576],
+            tbo_parent_token_range=None,
+        )
+        qsl = torch.tensor([0, 24576], dtype=torch.int32)
+
+        t1 = kernel.resolve_query_start_loc_i64(fb1, qsl)
+        t2 = kernel.resolve_query_start_loc_i64(fb2, qsl)
+
+        self.assertIs(t1, t2)
+        self.assertEqual(t1.dtype, torch.int64)
+        self.assertEqual(t1.tolist(), [0, 24576])
+
+    def test_lru_eviction_and_fallbacks(self):
+        from types import SimpleNamespace
+
+        kernel = FlashInferKDAPrefillKernel.__new__(FlashInferKDAPrefillKernel)
+        kernel._CU_SEQLENS_CACHE_MAX_ENTRIES = 2
+
+        t_a = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=1, extend_seq_lens_cpu=[64], tbo_parent_token_range=None),
+            torch.tensor([0, 64], dtype=torch.int32),
+        )
+        t_b = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=2, extend_seq_lens_cpu=[32, 96], tbo_parent_token_range=None),
+            torch.tensor([0, 32, 128], dtype=torch.int32),
+        )
+        # Touch t_a so t_b becomes LRU, then insert t_c to evict t_b.
+        self.assertIs(
+            kernel.resolve_query_start_loc_i64(
+                SimpleNamespace(batch_size=1, extend_seq_lens_cpu=[64], tbo_parent_token_range=None),
+                torch.tensor([0, 64], dtype=torch.int32),
+            ),
+            t_a,
+        )
+        t_c = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=1, extend_seq_lens_cpu=[128], tbo_parent_token_range=None),
+            torch.tensor([0, 128], dtype=torch.int32),
+        )
+        self.assertEqual(t_c.tolist(), [0, 128])
+        self.assertEqual(len(kernel._cu_seqlens_i64_cache), 2)
+        # t_b was evicted so resolving it creates a fresh tensor.
+        t_b2 = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=2, extend_seq_lens_cpu=[32, 96], tbo_parent_token_range=None),
+            torch.tensor([0, 32, 128], dtype=torch.int32),
+        )
+        self.assertIsNot(t_b2, t_b)
+        self.assertEqual(t_b2.tolist(), [0, 32, 128])
+
+        # Fallbacks when extend_seq_lens_cpu is None or TBO range is active.
+        qsl = torch.tensor([0, 16, 48], dtype=torch.int32)
+        t_none = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=2, extend_seq_lens_cpu=None, tbo_parent_token_range=None),
+            qsl,
+        )
+        self.assertEqual(t_none.dtype, torch.int64)
+        self.assertEqual(t_none.tolist(), [0, 16, 48])
+
+        t_tbo = kernel.resolve_query_start_loc_i64(
+            SimpleNamespace(batch_size=2, extend_seq_lens_cpu=[16, 32], tbo_parent_token_range=(0, 48)),
+            qsl,
+        )
+        self.assertEqual(t_tbo.dtype, torch.int64)
+        self.assertEqual(t_tbo.tolist(), [0, 16, 48])
+
+    def test_kda_backend_init_forward_metadata_uses_cached_query_start_loc_i64(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        kernel = FlashInferKDAPrefillKernel.__new__(FlashInferKDAPrefillKernel)
+        backend = KDAAttnBackend.__new__(KDAAttnBackend)
+        backend.device = torch.device("cpu")
+        backend._mamba_chunk_size = 64
+        backend.prefill_graph_metadata = None
+        backend.kernel_dispatcher = SimpleNamespace(extend_kernel=kernel)
+
+        def _fake_super_init(self_arg, batch_arg):
+            self_arg.forward_metadata = ForwardMetadata(
+                query_start_loc=torch.tensor([0, 24576], dtype=torch.int32),
+                mamba_cache_indices=torch.tensor([0], dtype=torch.int64),
+                has_mamba_track_mask=False,
+            )
+
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            extend_seq_lens_cpu=[24576],
+            tbo_parent_token_range=None,
+        )
+        with patch(
+            "sglang.srt.layers.attention.hybrid_linear_attn_backend.MambaAttnBackendBase.init_forward_metadata",
+            new=_fake_super_init,
+        ):
+            backend.init_forward_metadata(fb)
+            first = backend.forward_metadata.query_start_loc_i64
+            backend.init_forward_metadata(fb)
+            second = backend.forward_metadata.query_start_loc_i64
+
+        self.assertIs(first, second)
+        self.assertEqual(first.dtype, torch.int64)
+        self.assertEqual(first.tolist(), [0, 24576])
+
+
 if __name__ == "__main__":
     unittest.main()

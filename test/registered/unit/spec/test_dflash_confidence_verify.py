@@ -328,5 +328,57 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
         init_backends(False)
 
 
+def test_non_last_pp_stage_dflash_worker_handles_info_and_budget_queries(monkeypatch):
+    monkeypatch.setattr(
+        worker_mod,
+        "get_schedule",
+        lambda: types.SimpleNamespace(page_size=64),
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "get_spec",
+        lambda: types.SimpleNamespace(speculative_draft_window_size=None),
+    )
+    monkeypatch.setattr(worker_mod, "get_dp_tp_group", lambda: None)
+    monkeypatch.setattr(worker_mod, "SpecTpSync", lambda grp: None)
+    monkeypatch.setattr(worker_mod, "check_simulate_acc_token_mode", lambda: None)
+    monkeypatch.setattr(
+        worker_mod, "model_draft_parallel_spec", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        worker_mod, "resolve_draft_parallel_layout", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "get_parallel",
+        lambda: types.SimpleNamespace(
+            tp_rank=0,
+            pp_group=types.SimpleNamespace(is_last_rank=False),
+        ),
+    )
+
+    target_worker = types.SimpleNamespace(
+        device="cpu",
+        random_seed=0,
+        model_runner=types.SimpleNamespace(
+            spec_aux_config=types.SimpleNamespace(draft_model_config=None),
+            spec_algorithm=None,
+        ),
+    )
+    worker = worker_mod.DFlashWorkerV2(
+        server_args=None,
+        gpu_id=0,
+        nccl_port=0,
+        target_worker=target_worker,
+    )
+    assert worker._hosts_draft is False
+    assert worker._verify_planner is None
+    assert worker._info_dumper is None
+    assert worker.dump_info_records() is None
+    worker.clear_info_records()
+    assert worker.get_confidence_budget_prepare() is None
+    worker.set_dspark_forced_budget_frac(0.5)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

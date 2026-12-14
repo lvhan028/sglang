@@ -156,6 +156,8 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
     get_exec,
     get_model,
     get_parallel,
@@ -4392,9 +4394,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self.vision_tower = KimiK3VisionTower(config.vision_config)
-        self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
-
         self.language_model = None
         if not config.encoder_only:
             quant_description = getattr(quant_config, "quant_description", {})
@@ -4413,6 +4412,31 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 prefix=language_prefix,
             )
 
+        if self._should_build_vision_modules():
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        else:
+            self.vision_tower = None
+            self.mm_projector = None
+
+    def _should_build_vision_modules(self) -> bool:
+        if getattr(self.config, "encoder_only", False):
+            return True
+        if getattr(self.config, "language_only", False):
+            return False
+        if self.language_model is not None and not getattr(
+            self.language_model.pp_group, "is_first_rank", True
+        ):
+            return False
+        if get_context().is_config_namespace_published("disagg"):
+            disagg = get_disagg()
+            if (
+                disagg.disaggregation_mode == "decode"
+                and not disagg.enable_pd_role_switch
+            ):
+                return False
+        return True
+
     @property
     def model(self):
         return self.language_model
@@ -4428,7 +4452,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
             self.language_model.post_load_weights()
 
     def precompile_kernels_after_loading(self) -> None:
-        if self.config.language_only:
+        if self.vision_tower is None or getattr(self.config, "language_only", False):
             return
         if self.vision_tower.precompile_fused_rope():
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
@@ -4514,6 +4538,11 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        if self.vision_tower is None or self.mm_projector is None:
+            raise RuntimeError(
+                "Kimi-K3 vision tower is not loaded on this rank "
+                "(language-only, non-first PP stage, or decode disaggregation mode)"
+            )
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -4765,9 +4794,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if mapper is not None:
             weights = mapper.apply(weights)
 
+        has_vision = self.vision_tower is not None or self.mm_projector is not None
         vision_params = (
             None
-            if self.config.language_only
+            if getattr(self.config, "language_only", False) or not has_vision
             else dict(self.named_parameters(remove_duplicate=False))
         )
 

@@ -159,6 +159,47 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
+def group_concurrent_contiguous_ranges(
+    src_indices: Optional[npt.NDArray[np.integer]],
+    dst_indices: npt.NDArray[np.integer],
+) -> Tuple[List[int], List[int], List[int]]:
+    """Return contiguous (src_starts, dst_starts, lengths) without boxing elements.
+
+    When ``src_indices`` is ``None``, the source indices are assumed to be dense
+    ``0..len(dst_indices)-1`` (the packed staging buffer case).
+    """
+    n = dst_indices.size
+    if n == 0 or (src_indices is not None and src_indices.size == 0):
+        return [], [], []
+    if src_indices is not None and src_indices.size != n:
+        raise ValueError(
+            "group_concurrent_contiguous_ranges requires equal-length src/dst "
+            f"index arrays, got {src_indices.size} and {n}"
+        )
+    if n == 1:
+        src0 = 0 if src_indices is None else int(src_indices[0])
+        return [src0], [int(dst_indices[0])], [1]
+
+    if src_indices is None:
+        brk = np.flatnonzero(np.diff(dst_indices) != 1) + 1
+    else:
+        brk = np.flatnonzero((np.diff(src_indices) != 1) | (np.diff(dst_indices) != 1)) + 1
+
+    if brk.size == 0:
+        src0 = 0 if src_indices is None else int(src_indices[0])
+        return [src0], [int(dst_indices[0])], [n]
+
+    starts = np.empty(brk.size + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = brk
+    lengths = np.empty(brk.size + 1, dtype=np.int64)
+    lengths[:-1] = np.diff(starts)
+    lengths[-1] = n - starts[-1]
+
+    src_starts = starts.tolist() if src_indices is None else src_indices[starts].tolist()
+    return src_starts, dst_indices[starts].tolist(), lengths.tolist()
+
+
 @dataclasses.dataclass(frozen=True)
 class DCPTokenTransferPlan:
     target_src_token_indices: npt.NDArray[np.int64]
@@ -184,6 +225,7 @@ def build_dcp_token_transfer_plan(
     decode_prefix_len: int = 0,
     num_kv_tokens: Optional[int] = None,
     draft_rows_collapsed: bool = False,
+    include_draft: bool = True,
 ) -> DCPTokenTransferPlan:
     src_pages = np.asarray(src_page_indices, dtype=np.int64)
     dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
@@ -207,8 +249,6 @@ def build_dcp_token_transfer_plan(
             + dst_local % dst_page_size,
         )
 
-    draft_offsets = np.arange(num_kv_tokens, dtype=np.int64)
-    draft_local = src_page_offset * physical_page_size + draft_offsets
     chunk_start = decode_prefix_len + src_page_offset * physical_page_size
     target_offsets = np.arange(
         (dcp_rank - chunk_start) % dcp_size,
@@ -218,9 +258,14 @@ def build_dcp_token_transfer_plan(
     )
     target_local = (src_page_offset * physical_page_size + target_offsets) // dcp_size
     target_src, target_dst = rows(target_offsets, physical_page_size, target_local)
+    if not include_draft:
+        empty = np.empty((0,), dtype=np.int64)
+        return DCPTokenTransferPlan(target_src, target_dst, empty, empty)
     if draft_rows_collapsed:
         return DCPTokenTransferPlan(
             target_src, target_dst, target_src.copy(), target_dst.copy()
         )
+    draft_offsets = np.arange(num_kv_tokens, dtype=np.int64)
+    draft_local = src_page_offset * physical_page_size + draft_offsets
     draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)

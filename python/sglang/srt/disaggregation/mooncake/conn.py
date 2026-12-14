@@ -7,8 +7,8 @@ import os
 import struct
 import threading
 import time
-from collections import defaultdict
-from typing import Dict, List, Optional, Set, Tuple, Union
+from collections import defaultdict, deque
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
+    group_concurrent_contiguous_ranges,
     pack_int_lists,
     run_on_device,
     unpack_int_lists,
@@ -1600,6 +1601,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_rows: npt.NDArray[np.int64],
         pack_buffer,
         pack_offset_bytes: int,
+        wait_producer: bool = True,
     ) -> list:
         src_ptrs, dst_ptrs, page_bytes = dsa_index_k
         page_size = self.kv_args.page_size
@@ -1628,6 +1630,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 + dst_rows % page_size
             )
             layer_srcs = list(src_ptrs)
+            packed_src = False
             if pack_buffer is not None:
                 from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
 
@@ -1637,11 +1640,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_token_indices=src_units,
                     token_item_lens=[width] * len(layer_srcs),
                     pack_offset_bytes=pack_offset_bytes,
+                    wait_producer=wait_producer,
                 )
                 if packed is not None:
                     layer_srcs, src_units = packed
+                    packed_src = True
                     pack_offset_bytes += src_rows.size * width * len(src_ptrs)
-            groups = group_concurrent_contiguous(src_units, dst_units)
+            groups = group_concurrent_contiguous_ranges(
+                None if packed_src else src_units, dst_units
+            )
             params += [
                 (src_ptr, dst_ptr, width, groups)
                 for src_ptr, dst_ptr in zip(layer_srcs, dst_ptrs)
@@ -1740,6 +1747,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[Tuple[List[int], List[int], int]] = None,
+        wait_producer: bool = True,
     ) -> int:
         if num_kv_tokens is None:
             raise ValueError("PD DCP transfer requires num_kv_tokens")
@@ -1781,28 +1789,119 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             decode_prefix_len=decode_prefix_len,
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
+            include_draft=(num_draft > 0),
         )
         if plan.empty():
             return 0
 
         target_src_kv_ptrs = src_kv_ptrs[:num_target]
         src_token_indices = plan.target_src_token_indices
+        target_packed = False
+        dsa_index_k_params = None
+        target_pack_bytes = 0
         if pack_buffer is not None and src_token_indices.size:
             from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
 
-            packed = try_pack_dcp_src(
-                pack_buffer=pack_buffer,
-                kv_data_ptrs=target_src_kv_ptrs,
-                src_token_indices=src_token_indices,
-                token_item_lens=dcp_token_item_lens[:num_target],
-            )
-            if packed is not None:
-                target_src_kv_ptrs, src_token_indices = packed
+            # Fuse MLA target KV + DSA index-K keys & scales into a single
+            # gather kernel launch and a single stream sync.
+            fused_done = False
+            if dsa_index_k is not None:
+                idx_src_ptrs, idx_dst_ptrs, idx_page_bytes = dsa_index_k
+                value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
+                if (
+                    idx_page_bytes
+                    != physical_page_size * (value_bytes + scale_bytes)
+                    or (physical_page_size * value_bytes) % scale_bytes
+                ):
+                    raise ValueError(
+                        f"DSA index-K page of {idx_page_bytes} bytes does not split "
+                        f"into {value_bytes}-byte keys and {scale_bytes}-byte scales"
+                    )
+                if (
+                    idx_src_ptrs
+                    and idx_page_bytes % value_bytes == 0
+                    and idx_page_bytes % scale_bytes == 0
+                ):
+                    n_idx = len(idx_src_ptrs)
+                    fused_ptrs = (
+                        list(target_src_kv_ptrs)
+                        + list(idx_src_ptrs)
+                        + list(idx_src_ptrs)
+                    )
+                    fused_lens = (
+                        list(dcp_token_item_lens[:num_target])
+                        + [value_bytes] * n_idx
+                        + [scale_bytes] * n_idx
+                    )
+                    fused_page_bytes = [0] * num_target + [idx_page_bytes] * (
+                        2 * n_idx
+                    )
+                    fused_in_page_offsets = [0] * (num_target + n_idx) + [
+                        physical_page_size * value_bytes
+                    ] * n_idx
+                    packed = try_pack_dcp_src(
+                        pack_buffer=pack_buffer,
+                        kv_data_ptrs=fused_ptrs,
+                        src_token_indices=src_token_indices,
+                        token_item_lens=fused_lens,
+                        page_size=physical_page_size,
+                        src_page_bytes=fused_page_bytes,
+                        src_in_page_offsets=fused_in_page_offsets,
+                        wait_producer=wait_producer,
+                    )
+                    if packed is not None:
+                        packed_ptrs, src_token_indices = packed
+                        target_src_kv_ptrs = packed_ptrs[:num_target]
+                        idx_val_ptrs = packed_ptrs[num_target : num_target + n_idx]
+                        idx_scl_ptrs = packed_ptrs[num_target + n_idx :]
+                        target_packed = True
+                        fused_done = True
+                        target_pack_bytes = plan.target_src_token_indices.size * sum(
+                            fused_lens
+                        )
+                        dst_rows = plan.target_dst_token_indices
+                        dst_page = dst_rows // physical_page_size
+                        dst_in_page = dst_rows % physical_page_size
+                        val_dst_units = (
+                            dst_page * (idx_page_bytes // value_bytes) + dst_in_page
+                        )
+                        scl_dst_units = (
+                            dst_page * (idx_page_bytes // scale_bytes)
+                            + (physical_page_size * value_bytes // scale_bytes)
+                            + dst_in_page
+                        )
+                        val_groups = group_concurrent_contiguous_ranges(
+                            None, val_dst_units
+                        )
+                        scl_groups = group_concurrent_contiguous_ranges(
+                            None, scl_dst_units
+                        )
+                        dsa_index_k_params = [
+                            (src_ptr, dst_ptr, value_bytes, val_groups)
+                            for src_ptr, dst_ptr in zip(idx_val_ptrs, idx_dst_ptrs)
+                        ] + [
+                            (src_ptr, dst_ptr, scale_bytes, scl_groups)
+                            for src_ptr, dst_ptr in zip(idx_scl_ptrs, idx_dst_ptrs)
+                        ]
+            if not fused_done:
+                packed = try_pack_dcp_src(
+                    pack_buffer=pack_buffer,
+                    kv_data_ptrs=target_src_kv_ptrs,
+                    src_token_indices=src_token_indices,
+                    token_item_lens=dcp_token_item_lens[:num_target],
+                    wait_producer=wait_producer,
+                )
+                if packed is not None:
+                    target_src_kv_ptrs, src_token_indices = packed
+                    target_packed = True
+                    target_pack_bytes = plan.target_src_token_indices.size * sum(
+                        dcp_token_item_lens[:num_target]
+                    )
 
         layers_params = []
         if src_token_indices.size:
-            target_groups = group_concurrent_contiguous(
-                src_token_indices,
+            target_groups = group_concurrent_contiguous_ranges(
+                None if target_packed else src_token_indices,
                 plan.target_dst_token_indices,
             )
             layers_params += [
@@ -1814,7 +1913,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 for entry in range(num_target)
             ]
-        if dsa_index_k is not None and plan.target_src_token_indices.size:
+        if dsa_index_k_params is not None:
+            layers_params += dsa_index_k_params
+        elif dsa_index_k is not None and plan.target_src_token_indices.size:
             layers_params += self._dsa_index_k_dcp_params(
                 dsa_index_k,
                 plan.target_src_token_indices,
@@ -1826,6 +1927,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     + plan.draft_src_token_indices.size
                     * sum(dcp_token_item_lens[num_target:])
                 ),
+                wait_producer=wait_producer,
             )
         sliced_draft_params = []
         draft_to_pack = []
@@ -1837,7 +1939,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise ValueError(
                     "PD DCP with different draft TP sizes requires destination KV lengths"
                 )
-            draft_groups = group_concurrent_contiguous(
+            draft_groups = group_concurrent_contiguous_ranges(
                 plan.draft_src_token_indices,
                 plan.draft_dst_token_indices,
             )
@@ -1901,9 +2003,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             draft_src_ptrs, draft_dst_ptrs, src_strides, _, copy_widths = zip(
                 *draft_to_pack
             )
-            target_pack_bytes = plan.target_src_token_indices.size * sum(
-                dcp_token_item_lens[:num_target]
-            )
             packed = try_pack_dcp_src(
                 pack_buffer=pack_buffer,
                 kv_data_ptrs=draft_src_ptrs,
@@ -1911,13 +2010,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 token_item_lens=copy_widths,
                 src_token_item_lens=src_strides,
                 pack_offset_bytes=target_pack_bytes,
+                wait_producer=wait_producer,
             )
             if packed is None:
                 sliced_draft_params.extend(draft_to_pack)
             else:
                 packed_ptrs, packed_indices = packed
-                packed_groups = group_concurrent_contiguous(
-                    packed_indices, plan.draft_dst_token_indices
+                packed_groups = group_concurrent_contiguous_ranges(
+                    None, plan.draft_dst_token_indices
                 )
                 layers_params.extend(
                     (src, dst, width, packed_groups)
@@ -1947,14 +2047,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def set_transfer_blocks(
             src_ptr: int, dst_ptr: int, token_item_len: int, groups
         ) -> List[Tuple[int, int, int]]:
-            src_groups, dst_groups = groups
+            src_starts, dst_starts, run_lens = groups
             return [
                 (
-                    src_ptr + int(src_group[0]) * token_item_len,
-                    dst_ptr + int(dst_group[0]) * token_item_len,
-                    len(src_group) * token_item_len,
+                    src_ptr + s * token_item_len,
+                    dst_ptr + d * token_item_len,
+                    length * token_item_len,
                 )
-                for src_group, dst_group in zip(src_groups, dst_groups)
+                for s, d, length in zip(src_starts, dst_starts, run_lens)
             ]
 
         def process_layer(
@@ -1980,13 +2080,586 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if pack_buffer is not None:
                     concurrent.futures.wait(futures)
 
-        transfer_blocks = []
-        for layer_params in layers_params:
-            transfer_blocks.extend(set_transfer_blocks(*layer_params))
-        ret = self._transfer_data(mooncake_session_id, transfer_blocks)
+        use_array_transfer = (
+            getattr(self, "engine", None) is not None
+            and hasattr(self.engine, "batch_transfer_sync_arrays")
+            and "_transfer_data" not in self.__dict__
+            and type(self)._transfer_data is MooncakeKVManager._transfer_data
+        )
+        if use_array_transfer:
+            np_group_cache = {}
+            src_chunks = []
+            dst_chunks = []
+            len_chunks = []
+            for src_ptr, dst_ptr, token_item_len, groups in layers_params:
+                gid = id(groups)
+                cached = np_group_cache.get(gid)
+                if cached is None:
+                    src_starts, dst_starts, run_lens = groups
+                    if not run_lens:
+                        cached = None
+                    else:
+                        cached = (
+                            np.asarray(src_starts, dtype=np.uint64),
+                            np.asarray(dst_starts, dtype=np.uint64),
+                            np.asarray(run_lens, dtype=np.uint64),
+                        )
+                    np_group_cache[gid] = cached
+                if cached is None:
+                    continue
+                s_np, d_np, l_np = cached
+                w = np.uint64(token_item_len)
+                src_chunks.append(np.uint64(src_ptr) + s_np * w)
+                dst_chunks.append(np.uint64(dst_ptr) + d_np * w)
+                len_chunks.append(l_np * w)
+            if src_chunks:
+                ret = self.engine.batch_transfer_sync_arrays(
+                    mooncake_session_id,
+                    np.concatenate(src_chunks),
+                    np.concatenate(dst_chunks),
+                    np.concatenate(len_chunks),
+                    TransferIntent.FOREGROUND,
+                )
+            else:
+                ret = 0
+        else:
+            transfer_blocks = []
+            for layer_params in layers_params:
+                transfer_blocks.extend(set_transfer_blocks(*layer_params))
+            ret = self._transfer_data(mooncake_session_id, transfer_blocks)
         if ret != 0 or not sliced_draft_params:
             return ret
         return process_sliced_draft(sliced_draft_params)
+
+    def _try_send_kvcache_dcp_pipelined(
+        self,
+        kv_chunk: TransferKVChunk,
+        reqs_to_be_processed: List[TransferInfo],
+        executor: concurrent.futures.ThreadPoolExecutor,
+        worker_index: int,
+    ) -> bool:
+        """Pipeline multi-rank DCP pack + RDMA across disjoint slots in pack_buffer.
+
+        Overlaps GPU gather on ``gather_stream`` for rank ``r+1`` with Mooncake
+        RDMA transmission for rank ``r`` (and runs multiple peer RDMA batches
+        concurrently on ``executor``), using per-slot CUDA events instead of
+        serial ``gather_stream.synchronize()`` stalls.
+
+        Returns True when the chunk's peer sends were fully handled (including
+        last-chunk state/aux and conclude_transfer), or False to fall back to
+        the standard serial per-peer loop.
+        """
+        pack_buffers = getattr(self, "_dcp_pack_buffers", None)
+        if (
+            not pack_buffers
+            or self.enable_custom_mem_pool
+            or len(reqs_to_be_processed) < 2
+            or len(kv_chunk.prefill_kv_indices) == 0
+            or not self.kv_args.kv_data_ptrs
+            or self.kv_args.num_draft_entries != 0
+            or kv_chunk.num_kv_tokens is None
+        ):
+            return False
+        pack_buffer = pack_buffers[worker_index]
+        if pack_buffer is None:
+            return False
+
+        from sglang.srt.disaggregation.common.dcp_pack import (
+            get_dcp_slot_event,
+            try_pack_dcp_src,
+        )
+
+        physical_page_size = self.kv_args.page_size
+        src_layer_ids = self.kv_args.kv_layer_ids
+        num_target = len(self.kv_args.kv_data_ptrs)
+        src_page_offset = kv_chunk.index_slice.start or 0
+
+        # Step 1: validate all peers and compute a tight per-slot capacity bound
+        # upfront without building all 8 DCP plans in one long GIL-held burst.
+        active_items = []
+        max_slot_bytes = 0
+        with self.session_lock:
+            for req in reqs_to_be_processed:
+                if req.is_dummy:
+                    continue
+                if (
+                    self.state_layout_rejections.get(req.mooncake_session_id)
+                    is not None
+                    or req.mooncake_session_id in self.failed_sessions
+                ):
+                    return False
+
+        for req_idx, req in enumerate(reqs_to_be_processed):
+            if req.is_dummy:
+                continue
+            reg = self.decode_kv_args_table[req.mooncake_session_id]
+            try:
+                self.validate_aux_buffers(reg.dst_aux_ptrs, reg.dst_aux_item_lens)
+            except ValueError:
+                return False
+            if not reg.requires_dcp_relayout or req.dst_device_kv_indices is not None:
+                return False
+            skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(reg)
+            if skip_kv:
+                return False
+            dcp_token_item_lens = reg.dcp_token_item_lens
+            if dcp_token_item_lens is None:
+                return False
+            dst_kv_ptrs = reg.dst_kv_ptrs
+            dst_kv_item_lens = reg.dst_kv_item_lens
+            if dst_kv_item_lens and len(dst_kv_item_lens) != len(dst_kv_ptrs):
+                return False
+            dst_layer_ids = reg.dst_kv_layer_ids
+            if src_layer_ids or dst_layer_ids:
+                dst_indices = resolve_dcp_dst_entry_indices(
+                    src_layer_ids,
+                    dst_layer_ids,
+                    num_target,
+                    len(dst_kv_ptrs),
+                )
+                target_src_kv_ptrs = self.kv_args.kv_data_ptrs
+                target_dst_kv_ptrs = [dst_kv_ptrs[j] for j in dst_indices]
+            else:
+                target_src_kv_ptrs, target_dst_kv_ptrs, _ = self.get_mla_kv_ptrs_with_pp(
+                    self.kv_args.kv_data_ptrs,
+                    dst_kv_ptrs,
+                )
+
+            dsa_index_k = self.dsa_index_k_dcp_entries(reg)
+            idx_spec = None
+            fused_ptrs = list(target_src_kv_ptrs)
+            fused_lens = list(dcp_token_item_lens[:num_target])
+            fused_page_bytes = None
+            fused_in_page_offsets = None
+            if dsa_index_k is not None:
+                idx_src_ptrs, idx_dst_ptrs, idx_page_bytes = dsa_index_k
+                value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
+                if (
+                    idx_page_bytes
+                    != physical_page_size * (value_bytes + scale_bytes)
+                    or (physical_page_size * value_bytes) % scale_bytes
+                    or not idx_src_ptrs
+                    or idx_page_bytes % value_bytes != 0
+                    or idx_page_bytes % scale_bytes != 0
+                ):
+                    return False
+                n_idx = len(idx_src_ptrs)
+                fused_ptrs = (
+                    list(target_src_kv_ptrs)
+                    + list(idx_src_ptrs)
+                    + list(idx_src_ptrs)
+                )
+                fused_lens = (
+                    list(dcp_token_item_lens[:num_target])
+                    + [value_bytes] * n_idx
+                    + [scale_bytes] * n_idx
+                )
+                fused_page_bytes = [0] * num_target + [idx_page_bytes] * (2 * n_idx)
+                fused_in_page_offsets = [0] * (num_target + n_idx) + [
+                    physical_page_size * value_bytes
+                ] * n_idx
+                idx_spec = (idx_dst_ptrs, idx_page_bytes, value_bytes, scale_bytes, n_idx)
+
+            dcp_size = max(1, int(reg.dst_dcp_size))
+            max_rank_tokens = (int(kv_chunk.num_kv_tokens) + dcp_size - 1) // dcp_size
+            req_bytes = max_rank_tokens * sum(int(x) for x in fused_lens)
+            # Align each slot to 64 bytes so every slot preserves 4B/64B alignment.
+            slot_bytes = (req_bytes + 63) & ~63
+            if slot_bytes > max_slot_bytes:
+                max_slot_bytes = slot_bytes
+            active_items.append(
+                (
+                    req_idx,
+                    req,
+                    reg,
+                    skip_state,
+                    target_dst_kv_ptrs,
+                    dcp_token_item_lens,
+                    fused_ptrs,
+                    fused_lens,
+                    fused_page_bytes,
+                    fused_in_page_offsets,
+                    idx_spec,
+                )
+            )
+
+        if len(active_items) < 2 or max_slot_bytes == 0:
+            return False
+
+        # Cap at 2 ping-pong slots so each worker keeps at most 2 C++ RDMA
+        # submissions in flight without creating an executor-thread GIL storm
+        # against the main model-forward thread.
+        num_slots = min(2, len(active_items), pack_buffer.get_size() // max_slot_bytes)
+        if num_slots < 2:
+            return False
+
+        slot_offsets = [s * max_slot_bytes for s in range(num_slots)]
+        slot_events = [get_dcp_slot_event(pack_buffer, s) for s in range(num_slots)]
+        slot_futures: List[Optional[Tuple[int, concurrent.futures.Future]]] = [
+            None
+        ] * num_slots
+        all_futures: List[Tuple[int, concurrent.futures.Future]] = []
+        kv_results: Dict[int, int] = {}
+        packed_queue: deque = deque()
+        start_ts = time.perf_counter()
+
+        use_array_transfer = (
+            getattr(self, "engine", None) is not None
+            and hasattr(self.engine, "batch_transfer_sync_arrays")
+            and "_transfer_data" not in self.__dict__
+            and type(self)._transfer_data is MooncakeKVManager._transfer_data
+        )
+
+        def _transfer_arrays(
+            session_id: str,
+            src_arr: np.ndarray,
+            dst_arr: np.ndarray,
+            len_arr: np.ndarray,
+        ) -> int:
+            if src_arr.size == 0:
+                return 0
+            if use_array_transfer:
+                return self.engine.batch_transfer_sync_arrays(
+                    session_id,
+                    src_arr,
+                    dst_arr,
+                    len_arr,
+                    TransferIntent.FOREGROUND,
+                )
+            blocks = list(zip(src_arr.tolist(), dst_arr.tolist(), len_arr.tolist()))
+            return self._transfer_data(session_id, blocks)
+
+        def _expand_entry_ranges(
+            src_ptrs: Sequence[int],
+            dst_ptrs: Sequence[int],
+            elem_lens: Sequence[int],
+            starts_s,
+            starts_d,
+            run_lens,
+        ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            n_runs = len(run_lens)
+            n_entries = len(src_ptrs)
+            if n_runs == 0 or n_entries == 0:
+                empty = np.empty(0, dtype=np.uint64)
+                return empty, empty, empty
+            s_arr = np.asarray(starts_s, dtype=np.uint64)
+            d_arr = np.asarray(starts_d, dtype=np.uint64)
+            l_arr = np.asarray(run_lens, dtype=np.uint64)
+            sp = np.asarray(src_ptrs, dtype=np.uint64)[:, None]
+            dp = np.asarray(dst_ptrs, dtype=np.uint64)[:, None]
+            el = np.asarray(elem_lens, dtype=np.uint64)[:, None]
+            src_out = (sp + el * s_arr[None, :]).ravel()
+            dst_out = (dp + el * d_arr[None, :]).ravel()
+            len_out = (el * l_arr[None, :]).ravel()
+            return src_out, dst_out, len_out
+
+        def _build_transfer_arrays(
+            packed_ptrs: List[int],
+            plan,
+            target_dst_kv_ptrs: List[int],
+            dcp_token_item_lens: List[int],
+            idx_spec,
+        ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            src_parts = []
+            dst_parts = []
+            len_parts = []
+            src_starts, dst_starts, run_lens = group_concurrent_contiguous_ranges(
+                None, plan.target_dst_token_indices
+            )
+            s_a, d_a, l_a = _expand_entry_ranges(
+                packed_ptrs[:num_target],
+                target_dst_kv_ptrs,
+                dcp_token_item_lens[:num_target],
+                src_starts,
+                dst_starts,
+                run_lens,
+            )
+            if s_a.size:
+                src_parts.append(s_a)
+                dst_parts.append(d_a)
+                len_parts.append(l_a)
+            if idx_spec is not None:
+                idx_dst_ptrs, idx_page_bytes, value_bytes, scale_bytes, n_idx = idx_spec
+                idx_val_ptrs = packed_ptrs[num_target : num_target + n_idx]
+                idx_scl_ptrs = packed_ptrs[num_target + n_idx :]
+                dst_rows = plan.target_dst_token_indices
+                dst_page = dst_rows // physical_page_size
+                dst_in_page = dst_rows % physical_page_size
+                val_dst_units = (
+                    dst_page * (idx_page_bytes // value_bytes) + dst_in_page
+                )
+                scl_dst_units = (
+                    dst_page * (idx_page_bytes // scale_bytes)
+                    + (physical_page_size * value_bytes // scale_bytes)
+                    + dst_in_page
+                )
+                v_s, v_d, v_l = group_concurrent_contiguous_ranges(None, val_dst_units)
+                vs_a, vd_a, vl_a = _expand_entry_ranges(
+                    idx_val_ptrs,
+                    idx_dst_ptrs,
+                    [value_bytes] * n_idx,
+                    v_s,
+                    v_d,
+                    v_l,
+                )
+                if vs_a.size:
+                    src_parts.append(vs_a)
+                    dst_parts.append(vd_a)
+                    len_parts.append(vl_a)
+                s_s, s_d, s_l = group_concurrent_contiguous_ranges(None, scl_dst_units)
+                ss_a, sd_a, sl_a = _expand_entry_ranges(
+                    idx_scl_ptrs,
+                    idx_dst_ptrs,
+                    [scale_bytes] * n_idx,
+                    s_s,
+                    s_d,
+                    s_l,
+                )
+                if ss_a.size:
+                    src_parts.append(ss_a)
+                    dst_parts.append(sd_a)
+                    len_parts.append(sl_a)
+            if not src_parts:
+                empty = np.empty(0, dtype=np.uint64)
+                return empty, empty, empty
+            if len(src_parts) == 1:
+                return (
+                    np.ascontiguousarray(src_parts[0], dtype=np.uint64),
+                    np.ascontiguousarray(dst_parts[0], dtype=np.uint64),
+                    np.ascontiguousarray(len_parts[0], dtype=np.uint64),
+                )
+            return (
+                np.ascontiguousarray(np.concatenate(src_parts), dtype=np.uint64),
+                np.ascontiguousarray(np.concatenate(dst_parts), dtype=np.uint64),
+                np.ascontiguousarray(np.concatenate(len_parts), dtype=np.uint64),
+            )
+
+        def _enqueue_pack(item_idx: int) -> None:
+            (
+                _req_idx,
+                req,
+                reg,
+                _skip_state,
+                target_dst_kv_ptrs,
+                dcp_token_item_lens,
+                fused_ptrs,
+                fused_lens,
+                fused_page_bytes,
+                fused_in_page_offsets,
+                idx_spec,
+            ) = active_items[item_idx]
+            plan = build_dcp_token_transfer_plan(
+                kv_chunk.prefill_kv_indices,
+                req.dst_kv_indices,
+                physical_page_size=physical_page_size,
+                dcp_size=reg.dst_dcp_size,
+                dcp_rank=reg.dst_dcp_rank,
+                src_page_offset=src_page_offset,
+                decode_prefix_len=req.decode_prefix_len or 0,
+                num_kv_tokens=kv_chunk.num_kv_tokens,
+                draft_rows_collapsed=reg.dst_draft_rows_dcp_collapsed,
+                include_draft=False,
+            )
+            n_tokens = int(plan.target_src_token_indices.size)
+            if n_tokens == 0:
+                kv_results[item_idx] = 0
+                return
+            slot_idx = item_idx % num_slots
+            # Never overwrite a slot while its previous RDMA read is still active.
+            if slot_futures[slot_idx] is not None:
+                prev_idx, prev_fut = slot_futures[slot_idx]
+                kv_results[prev_idx] = prev_fut.result()
+                slot_futures[slot_idx] = None
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=fused_ptrs,
+                src_token_indices=plan.target_src_token_indices,
+                token_item_lens=fused_lens,
+                pack_offset_bytes=slot_offsets[slot_idx],
+                pack_capacity_bytes=max_slot_bytes,
+                page_size=physical_page_size if fused_page_bytes is not None else 0,
+                src_page_bytes=fused_page_bytes,
+                src_in_page_offsets=fused_in_page_offsets,
+                wait_producer=False,
+                sync=False,
+                slot_index=slot_idx,
+                done_event=slot_events[slot_idx],
+            )
+            assert packed is not None, "Pre-sized DCP pack slot unexpectedly overflowed"
+            packed_ptrs, _ = packed
+            src_arr, dst_arr, len_arr = _build_transfer_arrays(
+                packed_ptrs,
+                plan,
+                target_dst_kv_ptrs,
+                dcp_token_item_lens,
+                idx_spec,
+            )
+            packed_queue.append(
+                (item_idx, slot_idx, slot_events[slot_idx], src_arr, dst_arr, len_arr)
+            )
+
+        # Step 2: 2-slot ping-pong — prime 1 slot, launch its C++ RDMA transfer
+        # via batch_transfer_sync_arrays, and pack the next rank into the other
+        # slot while RDMA executes off-GIL.
+        try:
+            next_to_pack = 0
+            while packed_queue or next_to_pack < len(active_items):
+                if not packed_queue:
+                    _enqueue_pack(next_to_pack)
+                    next_to_pack += 1
+                    continue
+                item_idx, slot_idx, done_event, src_arr, dst_arr, len_arr = (
+                    packed_queue.popleft()
+                )
+                if done_event is not None:
+                    done_event.synchronize()
+                req = active_items[item_idx][1]
+                fut = executor.submit(
+                    _transfer_arrays,
+                    req.mooncake_session_id,
+                    src_arr,
+                    dst_arr,
+                    len_arr,
+                )
+                slot_futures[slot_idx] = (item_idx, fut)
+                all_futures.append((item_idx, fut))
+                if next_to_pack < len(active_items):
+                    _enqueue_pack(next_to_pack)
+                    next_to_pack += 1
+
+            for item_idx, fut in all_futures:
+                if item_idx not in kv_results:
+                    kv_results[item_idx] = fut.result()
+        finally:
+            if all_futures:
+                concurrent.futures.wait([fut for _, fut in all_futures])
+
+        # Step 3: fail fast if any peer's KV RDMA failed before sending state/aux.
+        active_by_req_idx = {
+            item[0]: (idx, item) for idx, item in enumerate(active_items)
+        }
+        failed_reqs = []
+        for req_idx, req in enumerate(reqs_to_be_processed):
+            if req.is_dummy:
+                continue
+            item_idx, _item = active_by_req_idx[req_idx]
+            ret = kv_results.get(item_idx, 0)
+            if ret != 0:
+                failed_reqs.append(req)
+        if failed_reqs:
+            with self.session_lock:
+                for failed_req in failed_reqs:
+                    self.session_failures[failed_req.mooncake_session_id] += 1
+                    if self.session_failures[failed_req.mooncake_session_id] >= 1:
+                        self.failed_sessions.add(failed_req.mooncake_session_id)
+                        logger.error(
+                            f"Session {failed_req.mooncake_session_id} failed."
+                        )
+            first_failed = failed_reqs[0]
+            self._poison_unsettled_send(kv_chunk.room)
+            self.conclude_failure(
+                bootstrap_room=kv_chunk.room,
+                failure_reason=(
+                    f"Failed to send kv chunk of {kv_chunk.room} to "
+                    f"{NetworkAddress(first_failed.endpoint, first_failed.dst_port).to_host_port_str()}"
+                ),
+            )
+            if self.enable_trace:
+                mooncake_trace_slice(
+                    kv_chunk.trace_ctx,
+                    MooncakeRequestStage.MOONCAKE_WORKER_SEND_SESSION,
+                    start_ts,
+                )
+            return True
+
+        polls = []
+        dst_ranks_infos = []
+        for req_idx, req in enumerate(reqs_to_be_processed):
+            if req.is_dummy:
+                if kv_chunk.is_last_chunk and req.room in self.request_status:
+                    self.update_status(req.room, KVPoll.Success)
+                continue
+            item_idx, item = active_by_req_idx[req_idx]
+            target_rank_registration_info = item[2]
+            skip_state = item[3]
+            if kv_chunk.is_last_chunk:
+                is_request_peer = (
+                    not self.kv_shard_state_peer_only
+                    or self._is_request_peer(target_rank_registration_info.dst_tp_rank)
+                )
+                if kv_chunk.state_indices and not skip_state and is_request_peer:
+                    state_rc = self.maybe_send_extra(
+                        req,
+                        kv_chunk.state_indices,
+                        executor,
+                        target_rank_registration_info,
+                    )
+                    if state_rc != 0:
+                        self._poison_unsettled_send(kv_chunk.room)
+                    if (
+                        self.request_status.get(kv_chunk.room, KVPoll.Failed)
+                        == KVPoll.Failed
+                    ):
+                        break
+                    if state_rc != 0:
+                        with self.session_lock:
+                            self.session_failures[req.mooncake_session_id] += 1
+                            self.failed_sessions.add(req.mooncake_session_id)
+                        self.conclude_failure(
+                            bootstrap_room=kv_chunk.room,
+                            failure_reason=(
+                                "Failed to send state components of "
+                                f"{kv_chunk.room} to "
+                                f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
+                            ),
+                        )
+                        break
+
+                send_aux_here = is_request_peer and (
+                    not self.layer_split_state_peer_only
+                    or self._is_layer_split_aux_peer(
+                        target_rank_registration_info.dst_tp_rank,
+                        target_rank_registration_info.dst_attn_tp_size,
+                    )
+                )
+                ret = (
+                    self.send_aux(
+                        req,
+                        kv_chunk.prefill_aux_index,
+                        target_rank_registration_info.dst_aux_ptrs,
+                        target_rank_registration_info.dst_aux_item_lens,
+                    )
+                    if send_aux_here
+                    else 0
+                )
+                if ret != 0:
+                    with self.session_lock:
+                        self.session_failures[req.mooncake_session_id] += 1
+                        self.failed_sessions.add(req.mooncake_session_id)
+                        logger.error(f"Session {req.mooncake_session_id} failed.")
+                    self._poison_unsettled_send(req.room)
+                polls.append(True if ret == 0 else False)
+                dst_ranks_infos.append((req.endpoint, req.dst_port))
+                if len(polls) == req.required_dst_info_num:
+                    status = KVPoll.Success if all(polls) else KVPoll.Failed
+                    self.conclude_transfer(
+                        bootstrap_room=req.room,
+                        status=status,
+                        targets=dst_ranks_infos,
+                        failure_reason=(
+                            None
+                            if status == KVPoll.Success
+                            else f"Failed to send aux data of {req.room}"
+                        ),
+                    )
+
+        if self.enable_trace:
+            mooncake_trace_slice(
+                kv_chunk.trace_ctx,
+                MooncakeRequestStage.MOONCAKE_WORKER_SEND_SESSION,
+                start_ts,
+            )
+        return True
 
     def send_kvcache_slice(
         self,
@@ -2446,12 +3119,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or rc
                 )
             elif self._is_generic_kvcache_state_type(st):
-                if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW) and not (
-                    src_data_ptrs and dst_data_ptrs
-                ):
-                    # A side without the draft (a PP stage, or a peer whose
-                    # draft KV ring resolved off) registered empty slots.
-                    continue
+                layer_split_elected = False
+                if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW):
+                    if not (src_data_ptrs and dst_data_ptrs):
+                        # A side without the draft (a PP stage, or a peer whose
+                        # draft KV ring resolved off) registered empty slots.
+                        continue
+                    if (
+                        self.layer_split_state_peer_only
+                        and target_rank_registration_info is not None
+                    ):
+                        if not self._is_layer_split_aux_peer(
+                            target_rank_registration_info.dst_tp_rank,
+                            target_rank_registration_info.dst_attn_tp_size,
+                        ):
+                            continue
+                        layer_split_elected = True
                 is_qwen4_qsa_state = st in (
                     StateType.QSA_PENDING,
                     StateType.QSA_COMPRESSED,
@@ -2500,7 +3183,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             "prefill and decode entries: "
                             f"{layout_mismatches}"
                         )
-                if has_heterogeneous_attn_tp and is_replicated_state:
+                if (
+                    has_heterogeneous_attn_tp
+                    and is_replicated_state
+                    and not layer_split_elected
+                ):
                     local_tp_rank_in_group = (
                         self.kv_args.engine_rank % self.attn_tp_size
                     )
@@ -2964,7 +3651,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
-                for req in reqs_to_be_processed:
+                # Keep per-peer DCP transfers serial on the transfer worker so
+                # each rank's off-GIL C++ batch_transfer_sync_arrays() call
+                # yields the GIL back to the main eager forward thread instead
+                # of spinning continuously across 8 ranks under high concurrency.
+                pipelined_dcp_handled = False
+                for req in () if pipelined_dcp_handled else reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
                         # Early exit if the request has failed
@@ -3087,6 +3779,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dsa_index_k=self.dsa_index_k_dcp_entries(
                                     target_rank_registration_info
                                 ),
+                                wait_producer=False,
                             )
                         elif (
                             self.is_mla_backend

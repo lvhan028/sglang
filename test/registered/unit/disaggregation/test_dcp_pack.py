@@ -391,6 +391,308 @@ class TestTryDcpPack(CustomTestCase):
         self.assertEqual(pack_view.storage_offset(), pack_offset)
         self.assertEqual(pack_view.numel(), src.size * item_len)
 
+    def test_group_concurrent_contiguous_ranges_matches_legacy(self):
+        from sglang.srt.disaggregation.common.utils import (
+            group_concurrent_contiguous,
+            group_concurrent_contiguous_ranges,
+        )
+
+        cases = [
+            (np.array([], dtype=np.int64), np.array([], dtype=np.int64)),
+            (np.array([7], dtype=np.int64), np.array([3], dtype=np.int64)),
+            (np.arange(10, dtype=np.int64), np.arange(20, 30, dtype=np.int64)),
+            (
+                np.array([0, 1, 2, 5, 6, 9], dtype=np.int64),
+                np.array([10, 11, 12, 13, 14, 20], dtype=np.int64),
+            ),
+            (
+                np.arange(8, dtype=np.int64),
+                np.array([0, 1, 2, 68, 69, 70, 71, 200], dtype=np.int64),
+            ),
+        ]
+        for src, dst in cases:
+            sg, dg = group_concurrent_contiguous(src, dst)
+            ss, ds, ls = group_concurrent_contiguous_ranges(src, dst)
+            self.assertEqual(ss, [g[0] for g in sg])
+            self.assertEqual(ds, [g[0] for g in dg])
+            self.assertEqual(ls, [len(g) for g in sg])
+            if np.array_equal(src, np.arange(dst.size, dtype=np.int64)):
+                ss2, ds2, ls2 = group_concurrent_contiguous_ranges(None, dst)
+                self.assertEqual((ss2, ds2, ls2), (ss, ds, ls))
+
+    def test_build_dcp_plan_include_draft_false_skips_draft_arrays(self):
+        src_pages = np.array([4, 1, 7], dtype=np.int32)
+        dst_pages = np.array([2, 5], dtype=np.int32)
+        full = build_dcp_token_transfer_plan(
+            src_pages,
+            dst_pages,
+            physical_page_size=64,
+            dcp_size=8,
+            dcp_rank=3,
+            num_kv_tokens=150,
+            include_draft=True,
+        )
+        no_draft = build_dcp_token_transfer_plan(
+            src_pages,
+            dst_pages,
+            physical_page_size=64,
+            dcp_size=8,
+            dcp_rank=3,
+            num_kv_tokens=150,
+            include_draft=False,
+        )
+        np.testing.assert_array_equal(
+            no_draft.target_src_token_indices, full.target_src_token_indices
+        )
+        np.testing.assert_array_equal(
+            no_draft.target_dst_token_indices, full.target_dst_token_indices
+        )
+        self.assertEqual(no_draft.draft_src_token_indices.size, 0)
+        self.assertEqual(no_draft.draft_dst_token_indices.size, 0)
+
+
+class TestMooncakePipelinedDcpSend(CustomTestCase):
+    """CPU unit tests for MooncakeKVManager._try_send_kvcache_dcp_pipelined."""
+
+    def _make_manager_and_reqs(self, dcp_size=8, pack_capacity_slots=8, fail_rank=None):
+        import threading
+        from collections import defaultdict
+
+        from sglang.srt.disaggregation.mooncake.conn import (
+            KVPoll,
+            MooncakeKVManager,
+        )
+
+        page_size = 64
+        token_bytes = 16
+        n_layers = 2
+        total_tokens = 256
+        src_pages = np.array([2, 0, 5, 1], dtype=np.int32)
+        dst_pages = np.array([3], dtype=np.int32)
+
+        # Allocate host backing buffers so transfer checks stay purely on CPU.
+        src_tensors = [
+            torch.arange(512 * token_bytes, dtype=torch.uint8).reshape(512, token_bytes)
+            for _ in range(n_layers)
+        ]
+        per_rank_tokens = total_tokens // dcp_size
+        slot_bytes = (per_rank_tokens * n_layers * token_bytes + 63) & ~63
+        pack_tensor = torch.zeros(pack_capacity_slots * slot_bytes, dtype=torch.uint8)
+        gather_stream = Mock()
+        pack_buf = SimpleNamespace(
+            buffer=pack_tensor,
+            fits=lambda n: n <= pack_tensor.numel(),
+            get_ptr=lambda: pack_tensor.data_ptr(),
+            get_size=lambda: pack_tensor.numel(),
+            get_gather_stream=lambda: gather_stream,
+            producer_stream=lambda: Mock(),
+        )
+
+        mgr = object.__new__(MooncakeKVManager)
+        mgr.kv_args = SimpleNamespace(
+            page_size=page_size,
+            kv_layer_ids=list(range(n_layers)),
+            kv_data_ptrs=[t.data_ptr() for t in src_tensors],
+            num_draft_entries=0,
+            engine_rank=0,
+            state_types=[],
+            state_layer_ids=[],
+            state_data_ptrs=[],
+            state_item_lens=[],
+            dsa_index_k_token_bytes=None,
+        )
+        mgr._dcp_pack_buffers = [pack_buf]
+        mgr.enable_custom_mem_pool = False
+        mgr.enable_trace = False
+        mgr.enable_deferred_decode_kv_release = False
+        mgr.kv_shard_state_peer_only = False
+        mgr.layer_split_state_peer_only = False
+        mgr.session_lock = threading.Lock()
+        mgr.state_layout_rejections = {}
+        mgr.failed_sessions = set()
+        mgr.session_failures = defaultdict(int)
+        mgr.request_status = {42: KVPoll.WaitingForInput}
+        mgr.decode_kv_args_table = {}
+        mgr.validate_aux_buffers = Mock()
+        mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
+        mgr._poison_unsettled_send = Mock()
+        mgr.conclude_failure = Mock()
+        mgr.conclude_transfer = Mock()
+        mgr.send_aux = Mock(return_value=0)
+        mgr.maybe_send_extra = Mock(return_value=0)
+        mgr.update_status = Mock()
+
+        reqs = []
+        dst_ptrs_by_session = {}
+        for r in range(dcp_size):
+            sess = f"decode-rank-{r}"
+            dst_ptrs = [0x10000000 + r * 0x100000 + l * 0x10000 for l in range(n_layers)]
+            dst_ptrs_by_session[sess] = dst_ptrs
+            mgr.decode_kv_args_table[sess] = SimpleNamespace(
+                dst_aux_ptrs=[0x9000],
+                dst_aux_item_lens=[8],
+                requires_dcp_relayout=True,
+                dcp_token_item_lens=[token_bytes] * n_layers,
+                dst_kv_ptrs=dst_ptrs,
+                dst_kv_item_lens=[page_size * token_bytes] * n_layers,
+                dst_kv_layer_ids=list(range(n_layers)),
+                dst_dcp_size=dcp_size,
+                dst_dcp_rank=r,
+                dst_draft_rows_dcp_collapsed=False,
+                dst_tp_rank=r,
+                dst_attn_tp_size=dcp_size,
+                dst_state_layer_ids=[],
+                dst_state_data_ptrs=[],
+                dst_state_item_lens=[],
+            )
+            reqs.append(
+                SimpleNamespace(
+                    is_dummy=False,
+                    mooncake_session_id=sess,
+                    dst_kv_indices=dst_pages,
+                    dst_device_kv_indices=None,
+                    decode_prefix_len=0,
+                    room=42,
+                    endpoint="127.0.0.1",
+                    dst_port=20000 + r,
+                    required_dst_info_num=dcp_size,
+                )
+            )
+
+        kv_chunk = SimpleNamespace(
+            room=42,
+            prefill_kv_indices=src_pages,
+            index_slice=slice(0, len(src_pages)),
+            num_kv_tokens=total_tokens,
+            is_last_chunk=True,
+            state_indices=[[7]],
+            prefill_aux_index=0,
+            trace_ctx=None,
+        )
+        return mgr, kv_chunk, reqs, pack_buf, slot_bytes
+
+    def test_pipelined_8_slots_and_2_slot_pingpong_overlap_and_disjoint_slots(self):
+        import concurrent.futures
+        import threading
+        import time
+
+        for cap_slots in (8, 2):
+            with self.subTest(cap_slots=cap_slots):
+                mgr, kv_chunk, reqs, pack_buf, slot_bytes = self._make_manager_and_reqs(
+                    dcp_size=8, pack_capacity_slots=cap_slots
+                )
+                pack_base = pack_buf.get_ptr()
+                active_rdma = 0
+                max_concurrent_rdma = 0
+                active_slots = set()
+                slot_collisions = 0
+                rdma_sessions = []
+                lock = threading.Lock()
+
+                def fake_transfer(session_id, blocks):
+                    nonlocal active_rdma, max_concurrent_rdma, slot_collisions
+                    slots_used = {
+                        (src_ptr - pack_base) // slot_bytes for src_ptr, _, _ in blocks
+                    }
+                    self.assertEqual(len(slots_used), 1)
+                    slot = next(iter(slots_used))
+                    with lock:
+                        if slot in active_slots:
+                            slot_collisions += 1
+                        active_slots.add(slot)
+                        active_rdma += 1
+                        max_concurrent_rdma = max(max_concurrent_rdma, active_rdma)
+                        rdma_sessions.append((session_id, slot, len(blocks)))
+                    time.sleep(0.015)
+                    with lock:
+                        active_slots.remove(slot)
+                        active_rdma -= 1
+                    return 0
+
+                mgr._transfer_data = fake_transfer
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                        return_value=nullcontext(),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+                    ) as copy_mock,
+                    concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor,
+                ):
+                    handled = mgr._try_send_kvcache_dcp_pipelined(
+                        kv_chunk, reqs, executor, worker_index=0
+                    )
+
+                self.assertTrue(handled)
+                self.assertEqual(copy_mock.call_count, 8)
+                self.assertEqual(len(rdma_sessions), 8)
+                self.assertEqual(slot_collisions, 0)
+                # Both 8-slot and 2-slot ping-pong must overlap at least 2 RDMA transfers.
+                self.assertGreaterEqual(max_concurrent_rdma, 2)
+                # Never called serial gather_stream.synchronize() on pipelined path.
+                pack_buf.get_gather_stream().synchronize.assert_not_called()
+                # Last chunk sent state + aux + concluded transfer once for all 8 peers.
+                self.assertEqual(mgr.maybe_send_extra.call_count, 8)
+                self.assertEqual(mgr.send_aux.call_count, 8)
+                mgr.conclude_transfer.assert_called_once()
+                mgr.conclude_failure.assert_not_called()
+
+    def test_pipelined_kv_failure_fails_fast_before_state_and_aux(self):
+        import concurrent.futures
+
+        mgr, kv_chunk, reqs, pack_buf, _ = self._make_manager_and_reqs(
+            dcp_size=4, pack_capacity_slots=4
+        )
+
+        def failing_transfer(session_id, blocks):
+            return -1 if session_id in ("decode-rank-1", "decode-rank-3") else 0
+
+        mgr._transfer_data = failing_transfer
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+            ),
+            concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor,
+        ):
+            handled = mgr._try_send_kvcache_dcp_pipelined(
+                kv_chunk, reqs, executor, worker_index=0
+            )
+
+        self.assertTrue(handled)
+        self.assertEqual(mgr.failed_sessions, {"decode-rank-1", "decode-rank-3"})
+        mgr._poison_unsettled_send.assert_called_once_with(42)
+        mgr.conclude_failure.assert_called_once()
+        mgr.maybe_send_extra.assert_not_called()
+        mgr.send_aux.assert_not_called()
+        mgr.conclude_transfer.assert_not_called()
+
+    def test_pipelined_falls_back_when_single_slot_or_draft_present(self):
+        import concurrent.futures
+
+        mgr, kv_chunk, reqs, _, _ = self._make_manager_and_reqs(
+            dcp_size=4, pack_capacity_slots=1
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertFalse(
+                mgr._try_send_kvcache_dcp_pipelined(
+                    kv_chunk, reqs, executor, worker_index=0
+                )
+            )
+            mgr2, kv_chunk2, reqs2, _, _ = self._make_manager_and_reqs(
+                dcp_size=4, pack_capacity_slots=4
+            )
+            mgr2.kv_args.num_draft_entries = 1
+            self.assertFalse(
+                mgr2._try_send_kvcache_dcp_pipelined(
+                    kv_chunk2, reqs2, executor, worker_index=0
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

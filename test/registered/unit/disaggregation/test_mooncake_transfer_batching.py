@@ -758,5 +758,369 @@ class TestMooncakeStagingDeviceType(unittest.TestCase):
         self.assertEqual(init_allocator.call_args.kwargs["device_type"], "xpu")
 
 
+class TestLayerSplitDraftRingPeerElection(CustomTestCase):
+    """LayerSplit + CP-TP must elect exactly one PP1 writer per decode rank
+    for replicated DRAFT_RING and REQUEST_ROW states."""
+
+    def _make_manager(self, *, src_rank, state_tp_size, ring_src, row_src, layer_split):
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.attn_tp_size = 1
+        mgr.state_tp_size = state_tp_size
+        mgr.attn_cp_size = state_tp_size
+        mgr.attn_cp_rank = src_rank
+        mgr.pp_size = 2
+        mgr.pp_rank = 1
+        mgr.kv_shard_size = 1
+        mgr.kv_shard_rank = 0
+        mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = True
+        mgr.layer_split_state_peer_only = layer_split
+        mgr.enable_custom_mem_pool = False
+        mgr.max_transfer_batch_indices = 0
+        mgr.state_strides_validated = set()
+        mgr.request_status = {99: KVPoll.Transferring}
+        mgr.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+            state_data_ptrs=[
+                [ring_src.ctypes.data] if ring_src is not None else [],
+                [row_src.ctypes.data] if row_src is not None else [],
+            ],
+            state_item_lens=[
+                [ring_src.strides[0]] if ring_src is not None else [],
+                [row_src.strides[0]] if row_src is not None else [],
+            ],
+            state_dim_per_tensor=[[], []],
+            state_layer_ids=[[], []],
+            state_window_tails=[None, None],
+        )
+        return mgr
+
+    def test_layer_split_cp_tp_elects_single_writer_for_draft_ring_and_request_row(
+        self,
+    ):
+        for state_tp_size, dst_attn_tp_size in ((4, 8), (4, 4), (4, 2), (4, 1)):
+            with self.subTest(
+                state_tp_size=state_tp_size, dst_attn_tp_size=dst_attn_tp_size
+            ):
+                ring_src = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
+                row_src = np.arange(4 * 8, dtype=np.uint8).reshape(4, 8)
+                ring_dst = [
+                    np.zeros_like(ring_src) for _ in range(dst_attn_tp_size)
+                ]
+                row_dst = [np.zeros_like(row_src) for _ in range(dst_attn_tp_size)]
+                ring_writers = {d: [] for d in range(dst_attn_tp_size)}
+                row_writers = {d: [] for d in range(dst_attn_tp_size)}
+
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+                        return_value=SimpleNamespace(
+                            enable_dsa_cache_layer_split=True,
+                            enable_kv_cache_sharding=False,
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                        return_value=SimpleNamespace(enable_unified_memory=False),
+                    ),
+                ):
+                    for src_rank in range(state_tp_size):
+                        mgr = self._make_manager(
+                            src_rank=src_rank,
+                            state_tp_size=state_tp_size,
+                            ring_src=ring_src,
+                            row_src=row_src,
+                            layer_split=True,
+                        )
+                        for d in range(dst_attn_tp_size):
+                            ring_base = ring_dst[d].ctypes.data
+                            ring_end = ring_base + ring_dst[d].nbytes
+                            row_base = row_dst[d].ctypes.data
+                            row_end = row_base + row_dst[d].nbytes
+
+                            def _transfer(
+                                _session,
+                                blocks,
+                                src_rank=src_rank,
+                                d=d,
+                                ring_base=ring_base,
+                                ring_end=ring_end,
+                                row_base=row_base,
+                                row_end=row_end,
+                            ):
+                                wrote_ring = False
+                                wrote_row = False
+                                for src_addr, dst_addr, length in blocks:
+                                    ctypes.memmove(dst_addr, src_addr, length)
+                                    if ring_base <= dst_addr < ring_end:
+                                        wrote_ring = True
+                                    elif row_base <= dst_addr < row_end:
+                                        wrote_row = True
+                                if wrote_ring:
+                                    ring_writers[d].append(src_rank)
+                                if wrote_row:
+                                    row_writers[d].append(src_rank)
+                                return 0
+
+                            mgr._transfer_data = _transfer
+                            reg = SimpleNamespace(
+                                dst_state_data_ptrs=[[ring_base], [row_base]],
+                                dst_state_item_lens=[
+                                    [ring_src.strides[0]],
+                                    [row_src.strides[0]],
+                                ],
+                                dst_state_dim_per_tensor=[[], []],
+                                dst_state_layer_ids=[[], []],
+                                dst_tp_rank=d,
+                                dst_attn_tp_size=dst_attn_tp_size,
+                                requires_dcp_relayout=True,
+                            )
+                            req = SimpleNamespace(
+                                room=99,
+                                mooncake_session_id=f"d{d}",
+                                dst_state_indices=[[0, 2, 0, 5], [1]],
+                            )
+                            rc = mgr.maybe_send_extra(
+                                req,
+                                [[0, 1, 3, 4], [2]],
+                                executor=None,
+                                target_rank_registration_info=reg,
+                            )
+                            self.assertEqual(rc, 0)
+
+                for d in range(dst_attn_tp_size):
+                    self.assertEqual(len(ring_writers[d]), 1)
+                    self.assertEqual(len(row_writers[d]), 1)
+                    self.assertEqual(ring_writers[d], row_writers[d])
+                    np.testing.assert_array_equal(ring_dst[d][2], ring_src[1])
+                    np.testing.assert_array_equal(ring_dst[d][5], ring_src[4])
+                    self.assertFalse(ring_dst[d][0].any())
+                    np.testing.assert_array_equal(row_dst[d][1], row_src[2])
+                    self.assertFalse(row_dst[d][0].any())
+
+                if (state_tp_size, dst_attn_tp_size) == (4, 8):
+                    self.assertEqual(
+                        [ring_writers[d][0] for d in range(8)],
+                        [0, 0, 1, 1, 2, 2, 3, 3],
+                    )
+
+    def test_layer_split_empty_draft_ptrs_on_pp0_skips_cleanly(self):
+        ring_dst = np.zeros((4, 16), dtype=np.uint8)
+        row_dst = np.zeros((4, 8), dtype=np.uint8)
+        mgr = self._make_manager(
+            src_rank=0,
+            state_tp_size=4,
+            ring_src=None,
+            row_src=None,
+            layer_split=True,
+        )
+        mgr._transfer_data = MagicMock(return_value=0)
+        reg = SimpleNamespace(
+            dst_state_data_ptrs=[[ring_dst.ctypes.data], [row_dst.ctypes.data]],
+            dst_state_item_lens=[[16], [8]],
+            dst_state_dim_per_tensor=[[], []],
+            dst_state_layer_ids=[[], []],
+            dst_tp_rank=0,
+            dst_attn_tp_size=8,
+            requires_dcp_relayout=True,
+        )
+        req = SimpleNamespace(
+            room=99, mooncake_session_id="d0", dst_state_indices=[[1], [1]]
+        )
+        rc = mgr.maybe_send_extra(
+            req, [[1], [1]], executor=None, target_rank_registration_info=reg
+        )
+        self.assertEqual(rc, 0)
+        mgr._transfer_data.assert_not_called()
+
+
+class TestDcpFusedTargetIndexKWithDraft(CustomTestCase):
+    """Target MLA + DSA Index-K fused packing must still trigger when
+    num_draft_entries > 0, and subsequent draft packing must not overwrite
+    the packed Index-K region."""
+
+    def test_fuses_target_and_index_k_with_nonzero_draft_and_disjoint_draft_pack(self):
+        page_size, dcp = 4, 2
+        target_bytes, value_bytes, scale_bytes = 8, 8, 4
+        idx_page_bytes = page_size * (value_bytes + scale_bytes)
+        draft_src_width, draft_dst_width = 8, 4
+        tokens = 8
+        src_pages = np.array([1, 3], dtype=np.int32)
+        dst_pages = np.array([2], dtype=np.int32)
+        logical = np.arange(tokens)
+        src_rows = src_pages[logical // page_size] * page_size + logical % page_size
+
+        target_src = np.zeros((16, target_bytes), dtype=np.uint8)
+        target_src[src_rows] = (
+            np.arange(1, tokens * target_bytes + 1, dtype=np.int64) % 251
+        ).astype(np.uint8).reshape(tokens, target_bytes)
+
+        idx_src = np.zeros((16, idx_page_bytes), dtype=np.uint8)
+        keys = ((np.arange(tokens * value_bytes) % 239) + 1).astype(np.uint8).reshape(
+            tokens, value_bytes
+        )
+        scales = ((np.arange(tokens * scale_bytes) % 223) + 1).astype(np.uint8).reshape(
+            tokens, scale_bytes
+        )
+        for row, k, sc in zip(src_rows, keys, scales):
+            pg, off = divmod(int(row), page_size)
+            idx_src[pg, off * value_bytes : (off + 1) * value_bytes] = k
+            sc_start = page_size * value_bytes + off * scale_bytes
+            idx_src[pg, sc_start : sc_start + scale_bytes] = sc
+
+        draft_src = np.zeros((16, draft_src_width), dtype=np.uint8)
+        draft_src[src_rows] = (
+            (np.arange(tokens * draft_src_width) % 199) + 1
+        ).astype(np.uint8).reshape(tokens, draft_src_width)
+
+        target_dst = np.zeros((16, target_bytes), dtype=np.uint8)
+        idx_dst = np.zeros((8, idx_page_bytes), dtype=np.uint8)
+        draft_dst = np.zeros((32, draft_dst_width), dtype=np.uint8)
+
+        pack_buf = torch.zeros(4096, dtype=torch.uint8)
+        pack_calls = []
+
+        def fake_try_pack(
+            *,
+            pack_buffer,
+            kv_data_ptrs,
+            src_token_indices,
+            token_item_lens,
+            src_token_item_lens=None,
+            pack_offset_bytes=0,
+            page_size=0,
+            src_page_bytes=None,
+            src_in_page_offsets=None,
+            **_kwargs,
+        ):
+            pack_calls.append(
+                {
+                    "n_ptrs": len(kv_data_ptrs),
+                    "pack_offset_bytes": pack_offset_bytes,
+                    "token_item_lens": list(token_item_lens),
+                }
+            )
+            n = int(src_token_indices.size)
+            src_strides = (
+                list(src_token_item_lens)
+                if src_token_item_lens is not None
+                else list(token_item_lens)
+            )
+            packed_ptrs = []
+            offset = pack_offset_bytes
+            base = pack_buffer.data_ptr()
+            for idx, (ptr, width, stride) in enumerate(
+                zip(kv_data_ptrs, token_item_lens, src_strides)
+            ):
+                packed_ptrs.append(base + offset)
+                pb = int(src_page_bytes[idx]) if src_page_bytes is not None else 0
+                ipo = (
+                    int(src_in_page_offsets[idx])
+                    if src_in_page_offsets is not None
+                    else 0
+                )
+                for out_i, row in enumerate(src_token_indices.tolist()):
+                    if page_size > 0 and pb > 0:
+                        src_addr = (
+                            int(ptr)
+                            + (row // page_size) * pb
+                            + ipo
+                            + (row % page_size) * int(stride)
+                        )
+                    else:
+                        src_addr = int(ptr) + row * int(stride)
+                    dst_addr = base + offset + out_i * int(width)
+                    ctypes.memmove(dst_addr, src_addr, int(width))
+                offset += n * int(width)
+            return packed_ptrs, np.arange(n, dtype=np.int64)
+
+        def memmove_transfer(_session, blocks):
+            for src_addr, dst_addr, length in blocks:
+                ctypes.memmove(dst_addr, src_addr, length)
+            return 0
+
+        manager = SimpleNamespace(
+            is_mla_backend=False,
+            kv_args=SimpleNamespace(
+                page_size=page_size,
+                kv_layer_ids=[10, 99],
+                kv_data_ptrs=[target_src.ctypes.data, draft_src.ctypes.data],
+                num_draft_entries=1,
+                engine_rank=0,
+                dsa_index_k_token_bytes=(value_bytes, scale_bytes),
+            ),
+            attn_tp_size=1,
+            max_transfer_batch_indices=0,
+            enable_custom_mem_pool=False,
+            _transfer_data=memmove_transfer,
+            _dsa_index_k_dcp_params=MagicMock(
+                side_effect=AssertionError("fused pack must handle DSA index-K")
+            ),
+        )
+
+        dst_rank = 1
+        with patch(
+            "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+            side_effect=fake_try_pack,
+        ):
+            rc = MooncakeKVManager.send_kvcache_dcp(
+                manager,
+                "session",
+                src_pages,
+                [target_dst.ctypes.data, draft_dst.ctypes.data],
+                dst_pages,
+                dcp_token_item_lens=[target_bytes, draft_src_width],
+                dst_dcp_size=dcp,
+                dst_dcp_rank=dst_rank,
+                src_page_offset=0,
+                decode_prefix_len=0,
+                num_kv_tokens=tokens,
+                executor=None,
+                dst_layer_ids=[10, 99],
+                dst_kv_item_lens=[
+                    page_size * target_bytes,
+                    page_size * dcp * draft_dst_width,
+                ],
+                dst_tp_rank=dst_rank,
+                dst_attn_tp_size=dcp,
+                pack_buffer=pack_buf,
+                dsa_index_k=(
+                    [idx_src.ctypes.data],
+                    [idx_dst.ctypes.data],
+                    idx_page_bytes,
+                ),
+            )
+
+        self.assertEqual(rc, 0)
+        # First pack call fuses target MLA + DSA Index-K keys & scales (3 ptrs);
+        # second packs sliced draft strictly AFTER the fused region.
+        self.assertEqual(len(pack_calls), 2)
+        self.assertEqual(pack_calls[0]["n_ptrs"], 3)
+        self.assertEqual(pack_calls[0]["pack_offset_bytes"], 0)
+        owned = np.arange(dst_rank, tokens, dcp)
+        expected_fused_bytes = owned.size * (target_bytes + value_bytes + scale_bytes)
+        self.assertEqual(pack_calls[1]["pack_offset_bytes"], expected_fused_bytes)
+
+        # Verify target MLA, DSA Index-K (keys + scales), and draft KV are byte-exact.
+        expected_dst_rows = 2 * page_size + owned // dcp
+        np.testing.assert_array_equal(
+            target_dst[expected_dst_rows], target_src[src_rows[owned]]
+        )
+        expected_idx = np.zeros_like(idx_dst)
+        for dst_row, src_idx in zip(expected_dst_rows, owned):
+            pg, off = divmod(int(dst_row), page_size)
+            expected_idx[pg, off * value_bytes : (off + 1) * value_bytes] = keys[
+                src_idx
+            ]
+            sc_start = page_size * value_bytes + off * scale_bytes
+            expected_idx[pg, sc_start : sc_start + scale_bytes] = scales[src_idx]
+        np.testing.assert_array_equal(idx_dst, expected_idx)
+        np.testing.assert_array_equal(
+            draft_dst[2 * page_size * dcp + logical],
+            draft_src[src_rows][:, draft_dst_width : 2 * draft_dst_width],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

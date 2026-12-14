@@ -7,11 +7,53 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+from sglang.kernels.ops.kvcache.pd_dcp_gather import (
+    build_mla_pack_metadata,
+    copy_mla_rows_into_pack,
+)
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.utils import device_stream_context
 
 logger = logging.getLogger(__name__)
+
+
+def _get_cuda_i64_scratch(
+    pack_buffer: StagingBuffer,
+    attr: str,
+    size: int,
+    device: torch.device,
+    slot_index: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return reusable per-slot (pinned_cpu, gpu) int64 scratch tensors on pack_buffer."""
+    slots = getattr(pack_buffer, attr, None)
+    if not isinstance(slots, dict):
+        slots = {}
+        setattr(pack_buffer, attr, slots)
+    pair = slots.get(slot_index)
+    if pair is None or pair[0].numel() < size:
+        cap = max(size, 256)
+        # Round up to next power of 2 to avoid repeated reallocations.
+        cap = 1 << (cap - 1).bit_length()
+        cpu_buf = torch.empty(cap, dtype=torch.int64, pin_memory=True)
+        gpu_buf = torch.empty(cap, dtype=torch.int64, device=device)
+        pair = (cpu_buf, gpu_buf)
+        slots[slot_index] = pair
+    return pair[0][:size], pair[1][:size]
+
+
+def get_dcp_slot_event(pack_buffer: StagingBuffer, slot_index: int):
+    """Return a reusable per-slot CUDA event on ``pack_buffer`` (or None off CUDA)."""
+    if not pack_buffer.buffer.is_cuda:
+        return None
+    events = getattr(pack_buffer, "_dcp_slot_events", None)
+    if not isinstance(events, dict):
+        events = {}
+        setattr(pack_buffer, "_dcp_slot_events", events)
+    ev = events.get(slot_index)
+    if ev is None:
+        ev = pack_buffer.device_module.Event()
+        events[slot_index] = ev
+    return ev
 
 
 def dcp_pack_buffer_bytes(
@@ -45,6 +87,13 @@ def try_pack_dcp_src(
     src_token_item_lens: Optional[Sequence[int]] = None,
     pack_offset_bytes: int = 0,
     pack_capacity_bytes: Optional[int] = None,
+    page_size: int = 0,
+    src_page_bytes: Optional[Sequence[int]] = None,
+    src_in_page_offsets: Optional[Sequence[int]] = None,
+    wait_producer: bool = True,
+    sync: bool = True,
+    slot_index: int = 0,
+    done_event=None,
 ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
     if pack_offset_bytes < 0:
         raise ValueError(
@@ -71,16 +120,87 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    row_indices = torch.as_tensor(
-        src_token_indices, device=pack.device, dtype=torch.int64
-    )
     gather_stream = pack_buffer.get_gather_stream()
-    gather_stream.wait_stream(pack_buffer.producer_stream())
+    if wait_producer:
+        gather_stream.wait_stream(pack_buffer.producer_stream())
+    has_paged = page_size > 0 and src_page_bytes is not None and any(
+        int(pb) > 0 for pb in src_page_bytes
+    )
     with device_stream_context(gather_stream):
-        copy_mla_rows_into_pack(
-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
-        )
-    gather_stream.synchronize()
+        if pack.is_cuda:
+            src_np = np.ascontiguousarray(src_token_indices, dtype=np.int64)
+            row_cpu, row_indices = _get_cuda_i64_scratch(
+                pack_buffer,
+                "_dcp_row_scratch",
+                n,
+                pack.device,
+                slot_index=slot_index,
+            )
+            row_cpu.copy_(torch.from_numpy(src_np))
+            row_indices.copy_(row_cpu, non_blocking=True)
+
+            metadata = build_mla_pack_metadata(
+                kv_data_ptrs,
+                n,
+                token_item_lens,
+                src_token_item_lens,
+                src_page_bytes=src_page_bytes,
+                src_in_page_offsets=src_in_page_offsets,
+            )
+            meta_cpu, meta_gpu = _get_cuda_i64_scratch(
+                pack_buffer,
+                "_dcp_meta_scratch",
+                len(metadata),
+                pack.device,
+                slot_index=slot_index,
+            )
+            meta_cpu.copy_(torch.tensor(metadata, dtype=torch.int64))
+            meta_gpu.copy_(meta_cpu, non_blocking=True)
+            extra_kwargs = (
+                {
+                    "page_size": page_size,
+                    "src_page_bytes": src_page_bytes,
+                    "src_in_page_offsets": src_in_page_offsets,
+                    "src_metadata": meta_gpu,
+                }
+                if has_paged
+                else {"src_metadata": meta_gpu}
+            )
+            copy_mla_rows_into_pack(
+                kv_data_ptrs,
+                row_indices,
+                pack,
+                token_item_lens,
+                src_token_item_lens,
+                **extra_kwargs,
+            )
+        else:
+            row_indices = torch.as_tensor(
+                src_token_indices, device=pack.device, dtype=torch.int64
+            )
+            if has_paged:
+                copy_mla_rows_into_pack(
+                    kv_data_ptrs,
+                    row_indices,
+                    pack,
+                    token_item_lens,
+                    src_token_item_lens,
+                    page_size=page_size,
+                    src_page_bytes=src_page_bytes,
+                    src_in_page_offsets=src_in_page_offsets,
+                )
+            else:
+                copy_mla_rows_into_pack(
+                    kv_data_ptrs,
+                    row_indices,
+                    pack,
+                    token_item_lens,
+                    src_token_item_lens,
+                )
+    if sync:
+        gather_stream.synchronize()
+    elif done_event is not None:
+        done_event.record(gather_stream)
 
     packed_ptrs: List[int] = []
     offset = 0

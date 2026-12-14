@@ -303,6 +303,41 @@ class MooncakeTransferEngine(KVTransferEngine):
             )
         return ret
 
+    def batch_transfer_sync_arrays(
+        self,
+        session_id: str,
+        buffers,
+        peer_buffer_addresses,
+        lengths,
+        intent: Optional[TransferIntent] = None,
+    ) -> int:
+        """Synchronously transfer data using contiguous 8-byte integer arrays.
+
+        Uses ``batch_transfer_sync_write_arrays`` when available to bypass
+        Python tuple/list construction and pybind list-to-vector conversion
+        under the GIL; falls back to ``batch_transfer_sync`` on older builds.
+        """
+        fn = getattr(self.engine, "batch_transfer_sync_write_arrays", None)
+        if fn is None:
+            return self.batch_transfer_sync(
+                session_id,
+                buffers.tolist(),
+                peer_buffer_addresses.tolist(),
+                lengths.tolist(),
+                intent,
+            )
+        try:
+            ret = fn(session_id, buffers, peer_buffer_addresses, lengths)
+        except Exception:
+            ret = -1
+        if ret < 0:
+            logger.debug(
+                "Failed to batch array transfer data. Session: %s, count=%d",
+                session_id,
+                len(buffers),
+            )
+        return ret
+
     def get_session_id(self):
         return self.session_id
 

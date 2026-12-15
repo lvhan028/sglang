@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
@@ -27,6 +28,80 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # is the last fp32 mantissa bit at 1.x, so the probe is fp32-exact (a 2^-24
 # tail would round back to the midpoint itself).
 DOUBLE_ROUND_PROBE = 1.0 + 2.0**-11 + 2.0**-23
+
+
+class TestKDAPrefillConvBlockTable(CustomTestCase):
+    def test_eager_conv_plan(self):
+        backend = object.__new__(KDAAttnBackend)
+        backend.device = "cpu"
+        metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 6144, 7168, 7680, 8192]),
+            mamba_cache_indices=torch.arange(4),
+        )
+        backend.forward_metadata = metadata
+        batch = SimpleNamespace(
+            logical_forward_mode=ForwardMode.MIXED,
+            extend_seq_lens_cpu=[6144, 1024, 512, 512],
+            tbo_parent_token_range=None,
+        )
+        with (
+            patch.object(kda_backend, "is_cuda", return_value=True),
+            patch.object(kda_backend, "is_pin_memory_available", return_value=False),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        ):
+            backend._init_prefill_conv_block_table(batch)
+        block_m = CAUSAL_CONV1D_FWD_BLOCK_M
+        expected = torch.tensor(
+            [
+                (seq, j)
+                for seq, length in enumerate([6144, 1024, 512, 512])
+                for j in range((length + block_m - 1) // block_m)
+            ],
+            dtype=torch.int32,
+        )
+        torch.testing.assert_close(metadata.conv_block_table, expected)
+
+    def test_eager_conv_plan_cleared_on_bypass(self):
+        backend = object.__new__(KDAAttnBackend)
+        long_batch = [8192, 1, 1, 1]
+        for name, fields in (
+            ("uniform", dict(extend_seq_lens_cpu=[2048] * 4)),
+            ("below_ratio", dict(extend_seq_lens_cpu=[6143, 1025, 512, 512])),
+            ("short", dict(extend_seq_lens_cpu=[4096, 1, 1, 1])),
+            ("small_bs", dict(extend_seq_lens_cpu=[8192, 0, 0], bs=3)),
+            ("no_lengths", dict(extend_seq_lens_cpu=None)),
+            ("wrong_batch", dict(bs=3)),
+            ("tbo", dict(tbo_parent_token_range=(0, 4))),
+            ("decode", dict(logical_forward_mode=ForwardMode.DECODE)),
+            ("verify", dict(logical_forward_mode=ForwardMode.TARGET_VERIFY)),
+            ("non_cuda", dict(cuda=False)),
+            ("capture", dict(capture=True)),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(
+                    kda_backend, "is_cuda", return_value=fields.pop("cuda", True)
+                ),
+                patch.object(
+                    torch.cuda,
+                    "is_current_stream_capturing",
+                    return_value=fields.pop("capture", False),
+                ),
+            ):
+                bs = fields.pop("bs", 4)
+                backend.forward_metadata = ForwardMetadata(
+                    query_start_loc=torch.empty(bs + 1),
+                    mamba_cache_indices=torch.arange(bs),
+                    conv_block_table=torch.empty(1, 2),
+                )
+                batch = SimpleNamespace(
+                    logical_forward_mode=ForwardMode.EXTEND,
+                    extend_seq_lens_cpu=long_batch,
+                    tbo_parent_token_range=None,
+                )
+                vars(batch).update(fields)
+                backend._init_prefill_conv_block_table(batch)
+                self.assertIsNone(backend.forward_metadata.conv_block_table)
 
 
 class TestTrackMambaStateDtype(CustomTestCase):

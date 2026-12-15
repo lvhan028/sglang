@@ -1,11 +1,13 @@
 import importlib.util
 from typing import Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    CAUSAL_CONV1D_FWD_BLOCK_M,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
@@ -29,7 +31,7 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
 from sglang.srt.utils.log_utils import rank0_log
 
 # KDA always uses the triton causal_conv1d_fn (no CUDA override).
@@ -44,7 +46,7 @@ elif is_cpu():
     causal_conv1d_update = causal_conv1d_update_cpu
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import (
@@ -765,6 +767,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        self._init_prefill_conv_block_table(forward_batch)
         if (
             self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -820,6 +823,56 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.device,
                     self.mamba_chunk_size,
                 )
+
+    def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
+        """Build a single compact conv grid for all KDA layers in an eager step."""
+        metadata = self.forward_metadata
+        metadata.conv_block_table = None
+        mode = forward_batch.logical_forward_mode
+        if (
+            not is_cuda()
+            or mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return
+
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            lengths is None
+            or len(lengths) < 4
+            or len(lengths) + 1 != metadata.query_start_loc.numel()
+            or sum(lengths) < 8192
+        ):
+            return
+
+        # On B300, table setup and per-CTA lookups outweigh the savings for
+        # short batches or when fewer than two thirds of the CTAs are empty.
+        block_m = CAUSAL_CONV1D_FWD_BLOCK_M
+        counts = [(length + block_m - 1) // block_m for length in lengths]
+        active = sum(counts)
+        longest = max(counts)
+        if (
+            len(counts) * longest < 3 * active
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+
+        # Use the graph kernel's (sequence, block) layout without bucket
+        # padding. Fill the pinned buffer directly, avoiding Python per tile.
+        host = torch.empty(
+            (active, 2),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=is_pin_memory_available(),
+        )
+        pairs = host.numpy()
+        blocks = np.arange(longest, dtype=np.int32)
+        start = 0
+        for seq, count in enumerate(counts):
+            pairs[start : start + count, 0] = seq
+            pairs[start : start + count, 1] = blocks[:count]
+            start += count
+        metadata.conv_block_table = host.to(self.device, non_blocking=True)
 
     def forward_decode(
         self,
@@ -1099,6 +1152,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+            block_table=self.forward_metadata.conv_block_table,
             output_split_size=split_size,
         )
         if split_size:

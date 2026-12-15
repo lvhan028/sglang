@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
@@ -270,6 +271,38 @@ class TestKDAPrefillGraph(CustomTestCase):
             self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
         self.assertTrue(bool((out[:, total:] == 0).all()), "padded rows not zeroed")
         self.assertTrue(torch.equal(self.conv_pool, ref_conv), "conv pool differs")
+
+    def test_eager_compact_conv_matches_rectangular(self):
+        lengths = [1, 7681, 0, 7, 511]
+        batch = _batch(lengths, [0, 64, 0, 0, 128])
+        self.backend.init_forward_metadata(batch)
+        meta = self.backend.forward_metadata
+        table = meta.conv_block_table
+        self.assertIsNotNone(table)
+        block_m = CAUSAL_CONV1D_FWD_BLOCK_M
+        self.assertEqual(
+            table.shape, (sum((n + block_m - 1) // block_m for n in lengths), 2)
+        )
+        mixed = torch.randn(
+            sum(lengths), DIM + 128, device="cuda", dtype=torch.bfloat16
+        )
+        mixed = mixed[:, :DIM]
+
+        def convolve(state):
+            return self.backend._convolve_prefill(
+                self.layer,
+                batch,
+                mixed,
+                state.transpose(-1, -2),
+                meta.mamba_cache_indices,
+            )
+
+        compact, rectangular = self.conv_pool.clone(), self.conv_pool.clone()
+        actual = convolve(compact)
+        meta.conv_block_table = None
+        expected = convolve(rectangular)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(compact, rectangular, atol=0, rtol=0)
 
     def test_without_radix_tracking(self):
         meta, graph, out = self._capture(track=False)

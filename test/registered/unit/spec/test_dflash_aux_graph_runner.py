@@ -197,6 +197,45 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
         self.assertEqual(len(logs.records), 1)
         self.assertIn("Logged once per worker", logs.records[0].getMessage())
 
+    def test_kv_router_layout_gates_aux_graph_capture(self):
+        """Aux graph capture runs for owner-only layouts (plain KV pool and
+        MLA + draft KV ring, even with attn_mqa layers), skips when any draft
+        layer routes to a non-owner window sub-pool, and tolerates None
+        max_running_requests."""
+        for name, owners, max_running, should_capture in (
+            ("mla_ring_all_owner", [True, True], 8, True),
+            ("plain_owner_none_max_running", [True, True], None, True),
+            ("independent_window_sub_pool", [True, False], 8, False),
+        ):
+            with self.subTest(layout=name):
+                worker = self._worker(
+                    decode_bs=[1, 2, 4], max_running_requests=max_running
+                )
+                # Ensure MLA-style layers without `.attn` (using `attn_mqa`)
+                # never cause AttributeError in the router check.
+                worker.draft_model.layers = [
+                    SimpleNamespace(
+                        self_attn=SimpleNamespace(
+                            attn_mqa=SimpleNamespace(layer_id=idx)
+                        )
+                    )
+                    for idx in range(len(owners))
+                ]
+                router = SimpleNamespace(
+                    layer_ids=lambda _o=owners: tuple(range(len(_o))),
+                    layer=lambda i, _o=owners: SimpleNamespace(owner=_o[i]),
+                )
+                worker.draft_model_runner = SimpleNamespace(
+                    token_to_kv_pool=SimpleNamespace(layer_router=router)
+                )
+                captured = self._init(worker)
+                if should_capture:
+                    self.assertEqual(captured, [[1, 2, 4]])
+                    self.assertIsNotNone(worker._aux_graph_runner)
+                else:
+                    self.assertEqual(captured, [])
+                    self.assertIsNone(worker._aux_graph_runner)
+
 
 if __name__ == "__main__":
     unittest.main()

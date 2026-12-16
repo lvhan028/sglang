@@ -2736,9 +2736,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
             return
+        # The aux graphs hold no sliding-window write locations: skip startup
+        # capture when any draft layer routes to an independent window sub-pool
+        # (non-owner route in KVLayerRouter) so serving stays on the eager path.
+        draft_runner = getattr(self, "draft_model_runner", None)
+        draft_pool = getattr(draft_runner, "token_to_kv_pool", None)
+        router = getattr(draft_pool, "layer_router", None)
+        if router is not None and any(
+            not router.layer(i).owner for i in router.layer_ids()
+        ):
+            logger.info("Skipping DFlash aux CUDA graph capture for window KV sub-pools")
+            return
         # A verify step holds at most the running limit of this rank; past the
         # largest decode bucket the target decode is eager and so is the append.
-        running = int(target_runner.max_running_requests)
+        running = (
+            int(target_runner.max_running_requests)
+            if target_runner.max_running_requests is not None
+            else decode_bs[-1]
+        )
         buckets = [bs for bs in decode_bs if bs < running]
         buckets.append(next((bs for bs in decode_bs if bs >= running), decode_bs[-1]))
         projected = self.draft_model.fc_tp_columns is not None

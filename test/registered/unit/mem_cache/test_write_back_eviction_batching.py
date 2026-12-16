@@ -86,6 +86,9 @@ class _FencedController(InstantWriteBackController):
     def _transfer_num_bytes(self, op):
         return 0
 
+    def reset(self):
+        self.write_queue.clear()
+
     def _submit(self, transfers):
         n = len(self.submitted)
         pages = {}
@@ -327,6 +330,125 @@ class _WriteBackBatchingSuite:
         self.assertIn(("sync", 0), cc.log)
         self.assertEqual(len(cache._fenced_write_acks), 0)
         cache.sanity_check()
+
+    def test_pp2_enables_forward_stream_fencing_unless_mamba_no_extra_buffer(self):
+        from sglang.srt.managers.scheduler import (
+            _should_fence_write_back_on_forward_stream,
+        )
+
+        # Standard non-overlap PP1 -> False; overlap PP1 -> True.
+        self.assertFalse(
+            _should_fence_write_back_on_forward_stream(
+                enable_overlap=False,
+                pp_size=1,
+                is_hybrid_ssm=False,
+                enable_mamba_extra_buffer=False,
+            )
+        )
+        self.assertTrue(
+            _should_fence_write_back_on_forward_stream(
+                enable_overlap=True,
+                pp_size=1,
+                is_hybrid_ssm=False,
+                enable_mamba_extra_buffer=False,
+            )
+        )
+        # PP2 forces enable_overlap=False, yet still runs forwards on
+        # forward_stream: enabled for non-hybrid and hybrid+extra_buffer (K3.1),
+        # disabled for hybrid without extra_buffer.
+        self.assertTrue(
+            _should_fence_write_back_on_forward_stream(
+                enable_overlap=False,
+                pp_size=2,
+                is_hybrid_ssm=False,
+                enable_mamba_extra_buffer=False,
+            )
+        )
+        self.assertTrue(
+            _should_fence_write_back_on_forward_stream(
+                enable_overlap=False,
+                pp_size=2,
+                is_hybrid_ssm=True,
+                enable_mamba_extra_buffer=True,
+            )
+        )
+        self.assertFalse(
+            _should_fence_write_back_on_forward_stream(
+                enable_overlap=False,
+                pp_size=2,
+                is_hybrid_ssm=True,
+                enable_mamba_extra_buffer=False,
+            )
+        )
+
+    def test_reset_and_release_host_resources_drain_fenced_writes_first(self):
+        """Both _reset_full() and release_host_resources() must synchronize
+        in-flight fenced D2H write-back acks before clearing/destroying host
+        memory pools."""
+        setup_allocator_context()
+        # 1) _reset_full drains before mem_pool_host.clear().
+        cache, allocator, host_pool = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache, allocator, seq)
+        cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
+        cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(len(cache._fenced_write_acks), 1)
+
+        order: list[str] = []
+        orig_clear = cc.mem_pool_host.clear
+
+        def tracked_clear():
+            order.append("host_clear")
+            return orig_clear()
+
+        orig_wait = cache.wait_fenced_writes
+
+        def tracked_wait():
+            order.append("wait_fenced")
+            return orig_wait()
+
+        with (
+            mock.patch.object(cc.mem_pool_host, "clear", side_effect=tracked_clear),
+            mock.patch.object(cache, "wait_fenced_writes", side_effect=tracked_wait),
+        ):
+            cache.reset()
+
+        self.assertIn(("sync", 0), cc.log)
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+        self.assertLess(order.index("wait_fenced"), order.index("host_clear"))
+
+        # 2) release_host_resources drains before host_pool_group.destroy().
+        cache2, allocator2, host_pool2 = self._fill_host_with_one_batch()
+        for seq in batch_seqs(1):
+            insert_seq(cache2, allocator2, seq)
+        cc2 = _FencedController(cache2.cache_controller, {id(host_pool2): "kv"})
+        cc2.load_fence_stream = cc2.write_fence_stream
+        cc2.forward_on_fence_stream = True
+        cc2.copies_done = False
+        cache2.cache_controller = cc2
+        cache2.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(len(cache2._fenced_write_acks), 1)
+
+        release_order: list[str] = []
+        cache2.host_pool_group = SimpleNamespace(
+            destroy=lambda: release_order.append("destroy")
+        )
+        orig_wait2 = cache2.wait_fenced_writes
+
+        def tracked_wait2():
+            release_order.append("wait_fenced")
+            return orig_wait2()
+
+        with mock.patch.object(cache2, "wait_fenced_writes", side_effect=tracked_wait2):
+            cache2.release_host_resources()
+
+        self.assertIn(("sync", 0), cc2.log)
+        self.assertEqual(len(cache2._fenced_write_acks), 0)
+        self.assertEqual(release_order, ["wait_fenced", "destroy"])
 
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back

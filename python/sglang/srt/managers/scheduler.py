@@ -506,6 +506,25 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _should_fence_write_back_on_forward_stream(
+    *,
+    enable_overlap: bool,
+    pp_size: int,
+    is_hybrid_ssm: bool,
+    enable_mamba_extra_buffer: bool,
+) -> bool:
+    """Whether write-back eviction fences only need to order ``forward_stream``.
+
+    Under ``pp_size > 1``, overlap scheduling is disabled, yet ``schedule_stream``
+    and ``forward_stream`` remain separate streams and every PP microbatch runs
+    on ``forward_stream``. Hybrid SSM models without ``enable_mamba_extra_buffer``
+    still run device-state copies on ``schedule_stream`` and must keep fencing it.
+    """
+    return (enable_overlap or pp_size > 1) and (
+        not is_hybrid_ssm or enable_mamba_extra_buffer
+    )
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -695,7 +714,18 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
-                cache_controller.forward_on_fence_stream = self.enable_overlap
+                cache_controller.forward_on_fence_stream = (
+                    _should_fence_write_back_on_forward_stream(
+                        enable_overlap=self.enable_overlap,
+                        pp_size=get_parallel().pp_size,
+                        is_hybrid_ssm=self.is_hybrid_ssm,
+                        enable_mamba_extra_buffer=bool(
+                            getattr(
+                                self.tree_cache, "enable_mamba_extra_buffer", False
+                            )
+                        ),
+                    )
+                )
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 

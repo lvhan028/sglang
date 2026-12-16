@@ -378,6 +378,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # flight, each with its copy's finish event; their host slots are
         # returned once the copy has finished.
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
+        # Stream-fenced write-back copies whose finish events must drain before
+        # host pools are cleared or destroyed (initialized before self.reset()).
+        self._fenced_write_acks: deque[HiCacheAck] = deque()
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -503,8 +506,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
-        # In-flight restores still read their host slots; finish them first.
+        # In-flight restores and stream-fenced write-backs still access host
+        # slots; finish them before clearing the tree or host pool.
         self._discard_restore_backups()
+        self.wait_fenced_writes()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -683,6 +688,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        self.wait_fenced_writes()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -4343,7 +4349,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def wait_fenced_writes(self) -> None:
         """Wait for the stream-fenced write-back copies, which
         ongoing_write_through no longer tracks."""
-        acks = self._fenced_write_acks
+        acks = getattr(self, "_fenced_write_acks", None)
+        if not acks:
+            return
         while acks:
             ack = acks.popleft()
             ack.finish_event.synchronize()

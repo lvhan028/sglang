@@ -4492,10 +4492,26 @@ class HybridLinearKVPool(KVCache):
         return int(getattr(self.full_kv_pool, "layer_shard_size", 1))
 
     @property
+    def has_pending_nccl_broadcast(self) -> bool:
+        return bool(getattr(self.full_kv_pool, "has_pending_nccl_broadcast", False))
+
+    @property
     def uses_zero_sm_prefetch(self) -> bool:
-        if getattr(self, "layer_transfer_counter", None) is not None:
-            return False
+        counter = getattr(self, "layer_transfer_counter", None)
+        if counter is not None:
+            from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+            if not isinstance(counter, LayerDoneCounter):
+                return False
         return bool(getattr(self.full_kv_pool, "uses_zero_sm_prefetch", False))
+
+    def can_zero_sm_prefetch_current_batch(self) -> bool:
+        if not self.layer_shard_enabled:
+            return False
+        fn = getattr(self.full_kv_pool, "can_zero_sm_prefetch_current_batch", None)
+        if fn is None:
+            return self.uses_zero_sm_prefetch
+        return bool(fn(getattr(self, "layer_transfer_counter", None)))
 
     def _is_layer_owned(self, layer_id: int) -> bool:
         if not self.layer_shard_enabled:
@@ -4636,6 +4652,15 @@ class HybridLinearKVPool(KVCache):
         # The layer-wise wait logic is executed at the Hybrid LinearPool level;
         # no additional wait is needed in the full_kv_pool
         self.full_kv_pool.register_layer_transfer_counter(None)
+        if hasattr(self.full_kv_pool, "set_parent_has_layer_transfer_counter"):
+            from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+            self.full_kv_pool.set_parent_has_layer_transfer_counter(
+                layer_transfer_counter is not None,
+                is_native=isinstance(layer_transfer_counter, LayerDoneCounter),
+            )
+        if hasattr(self.full_kv_pool, "_parent_layer_transfer_counter"):
+            self.full_kv_pool._parent_layer_transfer_counter = layer_transfer_counter
 
     def _wait_for_layer(self, layer_id: int):
         if self.layer_transfer_counter is not None:

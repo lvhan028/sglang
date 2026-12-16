@@ -17,7 +17,7 @@ from __future__ import annotations
 import ctypes
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -2817,6 +2817,446 @@ class TestLayerSplitPagePlanNoSync(CustomTestCase):
         self.assertIsNotNone(active_resolver)
         # Must complete far faster than the ~60ms sleep on forward_stream.
         self.assertLess(elapsed_ms, 10.0)
+
+
+class TestHiCacheLayerSplitDmaAndOverlap(CustomTestCase):
+    def test_direct_dma_gating_and_fragmentation_switch(self):
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa.utils import (
+            _eager_finalize_layer_split_prefetch,
+            _pool_uses_zero_sm_prefetch,
+            maybe_finalize_layer_split_prefetch,
+            maybe_prefetch_next_full_attention_kv_zero_sm,
+        )
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        pools, _, _ = _build_in_process_layer_split_ranks(
+            world_size=2,
+            layer_num=2,
+            num_pool_pages=16,
+            use_fp4_indexer=True,
+        )
+        p0 = pools[0]
+        p0._direct_dma_ready = True
+        p0.uses_zero_sm_prefetch = True
+
+        # 1) Native LayerDoneCounter allows direct DMA only when no H2D load is
+        #    active (consumer_index < 0); active load-back (consumer_index >= 0)
+        #    or non-native counters (External Linker / FlexKV) defer to NCCL.
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        counter = MagicMock(spec=LayerDoneCounter)
+        counter.consumer_index = -1
+        external_counter = SimpleNamespace(wait_until=MagicMock())
+        self.assertTrue(p0._can_use_dma_prefetch(counter))
+        counter.consumer_index = 0
+        self.assertFalse(p0._can_use_dma_prefetch(counter))
+        self.assertFalse(p0._can_use_dma_prefetch(external_counter))
+
+        # 2) Fragmentation threshold switches direct DMA <-> async NCCL.
+        low_frag_runs = [(0, 4), (10, 2)]  # 2 runs
+        high_frag_runs = [(i * 2, 1) for i in range(10)]  # 10 runs
+        with envs.SGLANG_DSA_LAYER_SPLIT_DMA_DIRECT_MAX_RUNS.override(4):
+            self.assertTrue(p0._should_use_direct_dma(low_frag_runs))
+            self.assertFalse(p0._should_use_direct_dma(high_frag_runs))
+        with envs.SGLANG_DSA_LAYER_SPLIT_DMA_DIRECT_MAX_RUNS.override(0):
+            self.assertFalse(p0._should_use_direct_dma(low_frag_runs))
+
+        # 3) HybridLinearKVPool delegates parent counter flag and gates non-native counters.
+        parent_flags: list[tuple[bool, bool]] = []
+        hybrid_stub = SimpleNamespace(
+            layer_shard_enabled=True,
+            layer_transfer_counter=None,
+            full_kv_pool=SimpleNamespace(
+                uses_zero_sm_prefetch=True,
+                register_layer_transfer_counter=lambda _c: None,
+                set_parent_has_layer_transfer_counter=lambda flag, is_native=True: parent_flags.append(
+                    (flag, is_native)
+                ),
+            ),
+        )
+        HybridLinearKVPool.register_layer_transfer_counter(hybrid_stub, counter)
+        self.assertEqual(parent_flags, [(True, True)])
+        self.assertTrue(HybridLinearKVPool.uses_zero_sm_prefetch.fget(hybrid_stub))
+        HybridLinearKVPool.register_layer_transfer_counter(
+            hybrid_stub, external_counter
+        )
+        self.assertEqual(parent_flags[-1], (True, False))
+        self.assertFalse(HybridLinearKVPool.uses_zero_sm_prefetch.fget(hybrid_stub))
+        HybridLinearKVPool.register_layer_transfer_counter(hybrid_stub, counter)
+
+        # 4) dsa.utils keeps early zero-SM DMA schedule active under native HiCache
+        #    and joins at for_dsa_consume=True (skipping pre-MegaMoE finalize).
+        events: list[str] = []
+        fake_hybrid_pool = SimpleNamespace(
+            layer_shard_enabled=True,
+            uses_zero_sm_prefetch=True,
+            layer_transfer_counter=counter,
+            prefetch_kv_buffer=lambda lid: events.append(f"prefetch:{lid}"),
+            finalize_pending_broadcasts=lambda: events.append("finalize_all"),
+        )
+        batch = _make_fake_extend_batch([0], [128], [64])
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.get_token_to_kv_pool",
+                return_value=fake_hybrid_pool,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.is_in_breakable_cuda_graph",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils._is_stream_capturing",
+                return_value=False,
+            ),
+        ):
+            self.assertTrue(_pool_uses_zero_sm_prefetch())
+            maybe_prefetch_next_full_attention_kv_zero_sm(batch, 7)
+            maybe_finalize_layer_split_prefetch(batch, for_dsa_consume=False)
+            maybe_finalize_layer_split_prefetch(batch, for_dsa_consume=True)
+        self.assertEqual(events, ["prefetch:7", "finalize_all"])
+
+        # Same under BCG replay after register_layer_transfer_counter():
+        events.clear()
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.get_token_to_kv_pool",
+                return_value=fake_hybrid_pool,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.get_forward_batch",
+                return_value=batch,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
+                return_value=True,
+            ),
+        ):
+            _eager_finalize_layer_split_prefetch(False)
+            _eager_finalize_layer_split_prefetch(True)
+        self.assertEqual(events, ["finalize_all"])
+
+    def test_unprefetched_active_pages_always_use_nccl_not_raw_pull(self):
+        """Unprefetched active_pages must never issue an unsynchronized raw
+        direct peer DMA pull (prevents RAW race on newly written tokens)."""
+        (p0, _p1), _, _ = _build_in_process_layer_split_ranks(
+            world_size=2, layer_num=2, num_pool_pages=16, use_fp4_indexer=True
+        )
+        p0._direct_dma_ready = True
+        p0.uses_zero_sm_prefetch = True
+        p0._parent_has_layer_transfer_counter = False
+        p0.layer_transfer_counter = None
+        active = torch.tensor([0, 1], dtype=torch.long)
+        p0.set_active_pages(torch.empty((0,), dtype=torch.long), active)
+
+        with patch.object(p0, "_dma_copy_kv_pages") as raw_kv, patch.object(
+            p0, "_dma_copy_index_pages"
+        ) as raw_idx, patch.object(
+            p0, "_broadcast_kv_pages_from_owner"
+        ) as bcast_kv, patch.object(
+            p0.index_key_cache, "_broadcast_index_pages_from_owner"
+        ) as bcast_idx:
+            p0._get_broadcastable_kv_buffer(1)
+            p0.index_key_cache.get_broadcastable_buffer(1)
+        raw_kv.assert_not_called()
+        raw_idx.assert_not_called()
+        bcast_kv.assert_called_once()
+        bcast_idx.assert_called_once()
+
+    def test_index_share_zero_row_layer_skips_index_k_but_keeps_latent_kv(self):
+        """When skip_topk_layers skips an Index-K layer (0-row owner buffer),
+        both direct DMA and NCCL paths skip Index-K while still transferring
+        latent KV for that layer."""
+        (p0, p1), _, _ = _build_in_process_layer_split_ranks(
+            world_size=2, layer_num=2, num_pool_pages=16, use_fp4_indexer=True
+        )
+        for p in (p0, p1):
+            p.skip_topk_layers = [False, True]
+            p.index_key_cache.buffer[1] = torch.empty(
+                (0, p.index_key_cache.remote_buffer.shape[1]),
+                dtype=p.index_key_cache.remote_buffer.dtype,
+            )
+
+        prefix = torch.tensor([0, 1], dtype=torch.long)
+        kv_dma_calls = []
+        idx_dma_calls = []
+        for p in (p0, p1):
+            p._direct_dma_ready = True
+            p.uses_zero_sm_prefetch = True
+            p.kv_broadcast_stream = None
+            p.set_active_pages(prefix, prefix, prefix_page_runs=[(0, 2)])
+            with patch.object(
+                p, "_dma_copy_kv_pages", side_effect=lambda *a, **k: kv_dma_calls.append(a)
+            ), patch.object(
+                p,
+                "_dma_copy_index_pages",
+                side_effect=lambda *a, **k: idx_dma_calls.append(a),
+            ):
+                p._prefetch_via_dma(1, prefix, include_kv=True)
+
+        # Non-owner p0 pulls latent KV only; Index-K is skipped.
+        self.assertEqual(len(kv_dma_calls), 1)
+        self.assertEqual(len(idx_dma_calls), 0)
+        self.assertEqual(p0.index_key_cache.remote_layer_id, 1)
+        self.assertEqual(p1.index_key_cache.remote_layer_id, 1)
+        self.assertEqual(p0.remote_kv_layer_id, 1)
+        self.assertEqual(p1.remote_kv_layer_id, 1)
+
+        # Unprefetched NCCL fallback on skipped layer 1 also skips index_select.
+        p1.index_key_cache.remote_layer_id = None
+        with patch.object(
+            p1.index_key_cache, "_broadcast_index_pages_from_owner"
+        ) as bcast_idx:
+            p1.index_key_cache.get_broadcastable_buffer(1)
+        bcast_idx.assert_not_called()
+        self.assertEqual(p1.index_key_cache.remote_layer_id, 1)
+
+    def test_broadcast_raw_tensor_no_pynccl_uses_cp_group_broadcast_and_pp2_global_rank(
+        self,
+    ):
+        """Without PyNCCL, CUDA tensors must broadcast via cp_group.broadcast
+        (device_group + local-to-global src rank) and CPU tensors must translate
+        owner_rank through cp_group.ranks under PP > 1."""
+        pool = LayerSplitDSATokenToKVPool.__new__(LayerSplitDSATokenToKVPool)
+        pool.layer_broadcast_comm = None
+
+        # Simulate PP stage 1 (global ranks [4, 5, 6, 7], local owner_rank=1 -> global 5).
+        bcast_calls = []
+        fake_cpu_group = object()
+        fake_cp_group = SimpleNamespace(
+            ranks=[4, 5, 6, 7],
+            cpu_group=fake_cpu_group,
+            get_available_pynccl_comm=lambda: None,
+            broadcast=lambda t, src=0: bcast_calls.append((t, src)) or t,
+        )
+        with get_parallel().override(attn_cp_group=fake_cp_group):
+            # Case 1: CUDA-like tensor uses cp_group.broadcast(tensor, src=owner_rank).
+            cuda_like = SimpleNamespace(is_cuda=True)
+            pool._broadcast_raw_tensor(cuda_like, owner_rank=1)
+            self.assertEqual(bcast_calls, [(cuda_like, 1)])
+
+            # Case 2: CPU tensor translates local owner_rank -> global rank 5.
+            cpu_tensor = torch.zeros(4)
+            with patch("torch.distributed.broadcast") as dist_bcast:
+                pool._broadcast_raw_tensor(cpu_tensor, owner_rank=1)
+            dist_bcast.assert_called_once_with(
+                cpu_tensor, src=5, group=fake_cpu_group
+            )
+
+    def test_early_zero_sm_prefetch_nccl_fallback_joins_before_megamoe(self):
+        """When early zero-SM prefetch falls back to NCCL at runtime (both
+        eager and BCG replay), it must join before returning so NCCL CTAs
+        never overlap the subsequent RS / MegaMoE."""
+        from sglang.srt.layers.attention.dsa import utils as dsa_utils
+
+        for is_bcg in (False, True):
+            with self.subTest(is_bcg=is_bcg):
+                events: list[str] = []
+                state = {"pending_nccl": False}
+
+                def fake_prefetch(lid):
+                    events.append(f"prefetch:{lid}")
+                    state["pending_nccl"] = True
+
+                def fake_finalize():
+                    events.append("finalize_all")
+                    state["pending_nccl"] = False
+
+                class _PoolProxy:
+                    layer_shard_enabled = True
+                    uses_zero_sm_prefetch = True
+                    layer_transfer_counter = None
+                    prefetch_kv_buffer = staticmethod(fake_prefetch)
+                    finalize_pending_broadcasts = staticmethod(fake_finalize)
+
+                    @property
+                    def has_pending_nccl_broadcast(self):
+                        return state["pending_nccl"]
+
+                batch = _make_fake_extend_batch([0], [128], [64])
+                with (
+                    patch.object(
+                        dsa_utils, "get_token_to_kv_pool", return_value=_PoolProxy()
+                    ),
+                    patch.object(dsa_utils, "dsa_use_prefill_cp", return_value=True),
+                    patch.object(dsa_utils, "_is_stream_capturing", return_value=False),
+                    patch.object(
+                        dsa_utils, "is_in_breakable_cuda_graph", return_value=is_bcg
+                    ),
+                    patch.object(dsa_utils, "get_forward_batch", return_value=batch),
+                ):
+                    if is_bcg:
+                        dsa_utils._eager_prefetch_next_full_attention_kv_zero_sm(3)
+                    else:
+                        dsa_utils.maybe_prefetch_next_full_attention_kv_zero_sm(
+                            batch, 3
+                        )
+                self.assertEqual(events, ["prefetch:3", "finalize_all"])
+                self.assertFalse(state["pending_nccl"])
+
+        # Conversely, normal eager maybe_prefetch_next_full_attention_kv runs
+        # BEFORE KDA _run_self_attn and is paired with kimi_k3's post-attn
+        # maybe_finalize_layer_split_prefetch(batch); it must NOT join eagerly
+        # so NCCL broadcast continues overlapping KDA.
+        events = []
+        state = {"pending_nccl": False}
+
+        def fake_prefetch_normal(lid):
+            events.append(f"prefetch:{lid}")
+            state["pending_nccl"] = True
+
+        def fake_finalize_normal():
+            events.append("finalize_all")
+            state["pending_nccl"] = False
+
+        class _NormalNcclPoolProxy:
+            layer_shard_enabled = True
+            uses_zero_sm_prefetch = False
+            layer_transfer_counter = None
+            prefetch_kv_buffer = staticmethod(fake_prefetch_normal)
+            finalize_pending_broadcasts = staticmethod(fake_finalize_normal)
+
+            @property
+            def has_pending_nccl_broadcast(self):
+                return state["pending_nccl"]
+
+        batch = _make_fake_extend_batch([0], [128], [64])
+        with (
+            patch.object(
+                dsa_utils,
+                "get_token_to_kv_pool",
+                return_value=_NormalNcclPoolProxy(),
+            ),
+            patch.object(dsa_utils, "dsa_use_prefill_cp", return_value=True),
+            patch.object(dsa_utils, "_is_stream_capturing", return_value=False),
+            patch.object(
+                dsa_utils, "is_in_breakable_cuda_graph", return_value=False
+            ),
+        ):
+            dsa_utils.maybe_prefetch_next_full_attention_kv(batch, 3)
+            self.assertEqual(events, ["prefetch:3"])
+            self.assertTrue(state["pending_nccl"])
+            dsa_utils.maybe_finalize_layer_split_prefetch(batch)
+            self.assertEqual(events, ["prefetch:3", "finalize_all"])
+            self.assertFalse(state["pending_nccl"])
+
+    def test_direct_only_dma_defers_fragmented_and_active_hicache_to_nccl(
+        self,
+    ):
+        """Low-frag L1-warm batches (consumer_index < 0, len(runs) <= max_runs)
+        take early 0-SM direct DMA with zero CPU barriers, while fragmented
+        batches or active HiCache load-backs (consumer_index >= 0) skip the
+        early hook and use async NCCL broadcast joined before MegaMoE."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa import utils as dsa_utils
+
+        pools, _, _ = _build_in_process_layer_split_ranks(
+            world_size=2,
+            layer_num=2,
+            num_pool_pages=16,
+            use_fp4_indexer=True,
+        )
+        p0 = pools[0]
+        p0._direct_dma_ready = True
+        p0.uses_zero_sm_prefetch = True
+        p0._remote_kv_ptrs = {1: 0x1000}
+        p0._remote_idx_ptrs = {1: 0x2000}
+        p0._kv_page_stride_bytes = 64
+        p0._idx_page_stride_bytes = 32
+
+        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
+        with patch(
+            "sglang.srt.mem_cache.dsa_cache_layer_split._is_native_layer_done_counter",
+            side_effect=lambda c: c is counter,
+        ):
+            p0.set_parent_has_layer_transfer_counter(True, is_native=True)
+            p0._parent_layer_transfer_counter = counter
+
+            # 1) L1-warm (consumer_index=-1), low fragmentation (2 runs <= 4):
+            #    eligible for early 0-SM direct DMA!
+            low_frag = torch.tensor([0, 1, 5, 6], dtype=torch.long)
+            p0.set_active_pages(low_frag, prefix_page_runs=[(0, 2), (5, 2)])
+            with envs.SGLANG_DSA_LAYER_SPLIT_DMA_DIRECT_MAX_RUNS.override(4):
+                self.assertTrue(p0.can_zero_sm_prefetch_current_batch())
+                self.assertFalse(p0._has_active_layer_transfer_counter())
+
+                # 2) L1-warm (consumer_index=-1), high fragmentation (6 runs > 4):
+                #    must NOT take early zero-SM DMA -> defers to KDA k-1 NCCL.
+                hi_frag = torch.tensor([0, 2, 4, 6, 8, 10], dtype=torch.long)
+                p0.set_active_pages(
+                    hi_frag, prefix_page_runs=[(i * 2, 1) for i in range(6)]
+                )
+                self.assertFalse(p0.can_zero_sm_prefetch_current_batch())
+
+                # 3) Active HiCache L2 load-back (consumer_index=0), even with
+                #    low fragmentation -> defers to KDA k-1 NCCL.
+                p0.set_active_pages(low_frag, prefix_page_runs=[(0, 2), (5, 2)])
+                counter.consumer_index = 0
+                self.assertTrue(p0._has_active_layer_transfer_counter())
+                self.assertFalse(p0.can_zero_sm_prefetch_current_batch())
+
+                # 4) Verify dsa.utils early zero-SM hook skips when
+                #    can_zero_sm_prefetch_current_batch() is False, while
+                #    maybe_prefetch_next_full_attention_kv + finalize run NCCL.
+                events: list[str] = []
+                state = {"pending_nccl": False}
+
+                class _DynamicHybridProxy:
+                    layer_shard_enabled = True
+                    uses_zero_sm_prefetch = True
+                    layer_transfer_counter = None
+
+                    @property
+                    def has_pending_nccl_broadcast(self):
+                        return state["pending_nccl"]
+
+                    def can_zero_sm_prefetch_current_batch(self):
+                        return False
+
+                    def prefetch_kv_buffer(self, lid):
+                        events.append(f"nccl_prefetch:{lid}")
+                        state["pending_nccl"] = True
+
+                    def finalize_pending_broadcasts(self):
+                        events.append("finalize_pre_megamoe")
+                        state["pending_nccl"] = False
+
+                batch = _make_fake_extend_batch([0], [128], [64])
+                with (
+                    patch.object(
+                        dsa_utils,
+                        "get_token_to_kv_pool",
+                        return_value=_DynamicHybridProxy(),
+                    ),
+                    patch.object(dsa_utils, "dsa_use_prefill_cp", return_value=True),
+                    patch.object(
+                        dsa_utils, "_is_stream_capturing", return_value=False
+                    ),
+                    patch.object(
+                        dsa_utils, "is_in_breakable_cuda_graph", return_value=False
+                    ),
+                ):
+                    # Early hook after DSA layer k -> instant no-op!
+                    dsa_utils.maybe_prefetch_next_full_attention_kv_zero_sm(batch, 7)
+                    self.assertEqual(events, [])
+                    # KDA k-1 hook -> launches async NCCL broadcast!
+                    dsa_utils.maybe_prefetch_next_full_attention_kv(batch, 7)
+                    # Pre-MegaMoE finalize -> joins NCCL broadcast!
+                    dsa_utils.maybe_finalize_layer_split_prefetch(
+                        batch, for_dsa_consume=False
+                    )
+                    self.assertEqual(
+                        events, ["nccl_prefetch:7", "finalize_pre_megamoe"]
+                    )
+                    self.assertFalse(state["pending_nccl"])
 
 
 if __name__ == "__main__":

@@ -332,9 +332,43 @@ def _pool_uses_zero_sm_prefetch() -> bool:
     pool = get_token_to_kv_pool()
     if hasattr(pool, "layer_shard_enabled") and not pool.layer_shard_enabled:
         return False
-    if getattr(pool, "layer_transfer_counter", None) is not None:
-        return False
+    counter = getattr(pool, "layer_transfer_counter", None)
+    if counter is not None:
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        if not isinstance(counter, LayerDoneCounter):
+            return False
+        return bool(
+            getattr(pool, "uses_zero_sm_prefetch", False)
+            or (
+                hasattr(pool, "full_kv_pool")
+                and getattr(pool.full_kv_pool, "uses_zero_sm_prefetch", False)
+            )
+        )
     return bool(getattr(pool, "uses_zero_sm_prefetch", False))
+
+
+def _pool_can_zero_sm_prefetch_current_batch() -> bool:
+    if not _pool_uses_zero_sm_prefetch():
+        return False
+    pool = get_token_to_kv_pool()
+    fn = getattr(pool, "can_zero_sm_prefetch_current_batch", None)
+    if fn is not None:
+        return bool(fn())
+    return True
+
+
+def _pool_has_pending_nccl_broadcast() -> bool:
+    pool = get_token_to_kv_pool()
+    if hasattr(pool, "layer_shard_enabled") and not pool.layer_shard_enabled:
+        return False
+    return bool(
+        getattr(pool, "has_pending_nccl_broadcast", False)
+        or (
+            hasattr(pool, "full_kv_pool")
+            and getattr(pool.full_kv_pool, "has_pending_nccl_broadcast", False)
+        )
+    )
 
 
 def _is_stream_capturing() -> bool:
@@ -359,7 +393,7 @@ def _eager_prefetch_next_full_attention_kv(
 def _eager_prefetch_next_full_attention_kv_zero_sm(
     next_full_attention_layer_id: int,
 ) -> None:
-    if not _pool_uses_zero_sm_prefetch():
+    if not _pool_can_zero_sm_prefetch_current_batch():
         return
     forward_batch = get_forward_batch()
     if not dsa_use_prefill_cp(forward_batch):
@@ -367,11 +401,22 @@ def _eager_prefetch_next_full_attention_kv_zero_sm(
     prefetch_kv_buffer = _pool_prefetch_kv_buffer()
     if prefetch_kv_buffer is not None:
         prefetch_kv_buffer(next_full_attention_layer_id)
+        # Early zero-SM prefetch runs right before RS / MegaMoE (after the
+        # regular finalize hook). If DMA fell back to NCCL at runtime, join
+        # immediately so NCCL CTAs cannot deadlock against MegaMoE.
+        if _pool_has_pending_nccl_broadcast():
+            finalize = _pool_finalize_pending_broadcasts()
+            if finalize is not None:
+                finalize()
 
 
 @eager_on_graph
 def _eager_finalize_layer_split_prefetch(for_dsa_consume: bool = False) -> None:
-    if not for_dsa_consume and _pool_uses_zero_sm_prefetch():
+    if (
+        not for_dsa_consume
+        and _pool_uses_zero_sm_prefetch()
+        and not _pool_has_pending_nccl_broadcast()
+    ):
         return
     if for_dsa_consume and not _pool_uses_zero_sm_prefetch():
         return
@@ -432,9 +477,17 @@ def maybe_prefetch_next_full_attention_kv_zero_sm(
         _eager_prefetch_next_full_attention_kv_zero_sm(next_full_attention_layer_id)
         return
 
-    if not dsa_use_prefill_cp(forward_batch) or _is_stream_capturing():
+    if (
+        not _pool_can_zero_sm_prefetch_current_batch()
+        or not dsa_use_prefill_cp(forward_batch)
+        or _is_stream_capturing()
+    ):
         return
     prefetch_kv_buffer(next_full_attention_layer_id)
+    if _pool_has_pending_nccl_broadcast():
+        finalize = _pool_finalize_pending_broadcasts()
+        if finalize is not None:
+            finalize()
 
 
 def maybe_finalize_layer_split_prefetch(
@@ -475,7 +528,7 @@ def maybe_finalize_layer_split_prefetch(
         return
 
     zero_sm = _pool_uses_zero_sm_prefetch()
-    if not for_dsa_consume and zero_sm:
+    if not for_dsa_consume and zero_sm and not _pool_has_pending_nccl_broadcast():
         return
     if for_dsa_consume and not zero_sm:
         return

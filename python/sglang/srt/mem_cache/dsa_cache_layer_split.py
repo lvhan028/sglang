@@ -41,6 +41,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.kvcache import dsa_index_k_cache
+from sglang.kernels.ops.kvcache.dsa_rows import copy_active_rows
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
@@ -51,7 +52,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     unwrap_write_loc,
 )
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 if TYPE_CHECKING:
@@ -74,6 +75,17 @@ def _record_stream_if_supported(tensor: Optional[torch.Tensor], stream) -> None:
     ):
         return
     tensor.record_stream(stream)
+
+
+def _is_native_layer_done_counter(counter) -> bool:
+    """True only for SGLang's CUDA-event ``LayerDoneCounter`` (not CPU-future
+    or external-linker / FlexKV counters that may invoke collectives inside
+    ``wait_until``)."""
+    if counter is None:
+        return False
+    from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+    return isinstance(counter, LayerDoneCounter)
 
 
 def _is_device_stream_capturing(device_module) -> bool:
@@ -220,6 +232,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 device=self.remote_buffer.device, dtype=torch.long, non_blocking=True
             )
         local_idx = self.pool._local_layer_idx(layer_id)
+        if not self.pool._should_allocate_index_layer(local_idx):
+            return
         is_owned = self.pool._is_layer_owned(layer_id)
         owner_rank = self.pool._get_layer_owner_rank(layer_id)
         max_tile = max(
@@ -234,14 +248,22 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             tile_ids = page_ids[start:end]
             staging = staging_full[: end - start]
             if is_owned:
-                torch.index_select(self.buffer[local_idx], 0, tile_ids, out=staging)
+                if not copy_active_rows(
+                    self.buffer[local_idx], tile_ids, staging, pack=True
+                ):
+                    torch.index_select(
+                        self.buffer[local_idx], 0, tile_ids.long(), out=staging
+                    )
             self.pool._broadcast_raw_tensor(
                 staging,
                 owner_rank,
                 use_layer_broadcast_comm=use_layer_broadcast_comm,
             )
             if not is_owned:
-                self.remote_buffer.index_copy_(0, tile_ids, staging)
+                if not copy_active_rows(
+                    self.remote_buffer, tile_ids, staging, pack=False
+                ):
+                    self.remote_buffer.index_copy_(0, tile_ids.long(), staging)
 
     def _finalize_pending_broadcast(
         self, *, set_remote_layer_id: bool = True
@@ -257,6 +279,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 self.pool.kv_broadcast_stream
             )
         self.pending_remote_broadcast = False
+        if not getattr(self.pool, "pending_remote_kv_broadcast", False):
+            self.pool._pending_uses_nccl_broadcast = False
         if set_remote_layer_id and self.pending_remote_layer_id is not None:
             self.remote_layer_id = self.pending_remote_layer_id
         self.pending_remote_layer_id = None
@@ -286,6 +310,10 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 return
             self._finalize_pending_broadcast(set_remote_layer_id=False)
 
+        local_idx = self.pool._local_layer_idx(layer_id)
+        if not self.pool._should_allocate_index_layer(local_idx):
+            self.remote_layer_id = layer_id
+            return
         if not self._index_active_pages_compatible():
             return
         prefix_pages = getattr(self.pool, "_active_prefix_page_ids", None)
@@ -296,47 +324,41 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             return
 
         broadcast_stream = getattr(self.pool, "kv_broadcast_stream", None)
-        if self.pool._can_use_zero_sm_prefetch(layer_transfer_counter):
-            if self.pool._is_layer_owned(layer_id):
-                self.remote_layer_id = layer_id
-                return
-            runs = self.pool._get_active_prefix_page_runs()
-            if not runs:
-                self.remote_layer_id = layer_id
-                return
-            if broadcast_stream is None:
-                self.pool._dma_copy_index_pages(layer_id, runs, stream=None)
-                self.remote_layer_id = layer_id
-                return
-            broadcast_stream.wait_stream(self.pool.device_module.current_stream())
-            with self.pool.device_module.stream(broadcast_stream):
-                self.pool._dma_copy_index_pages(layer_id, runs, stream=broadcast_stream)
-                if self._prefetch_done_event is None and hasattr(
-                    self.pool.device_module, "Event"
-                ):
-                    self._prefetch_done_event = self.pool.device_module.Event()
-                if self._prefetch_done_event is not None:
-                    self._prefetch_done_event.record(broadcast_stream)
-            self.pending_remote_layer_id = layer_id
-            self.pending_remote_broadcast = True
+        if self.pool.can_zero_sm_prefetch_current_batch(layer_transfer_counter):
+            self.pool._prefetch_via_dma(
+                layer_id,
+                prefix_pages,
+                layer_transfer_counter=layer_transfer_counter,
+                layer_transfer_idx=layer_transfer_idx,
+                include_kv=False,
+            )
             return
 
+        effective_counter = (
+            layer_transfer_counter
+            if layer_transfer_counter is not None
+            else getattr(self.pool, "layer_transfer_counter", None)
+        )
+        effective_idx = (
+            layer_transfer_idx if layer_transfer_idx is not None else local_idx
+        )
+        prefix_pages_gpu = self.pool._get_prefix_page_ids_gpu(prefix_pages)
         if self.pool.layer_broadcast_comm is None or broadcast_stream is None:
-            if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                layer_transfer_counter.wait_until(layer_transfer_idx)
+            if effective_counter is not None:
+                effective_counter.wait_until(effective_idx)
             self._broadcast_index_pages_from_owner(
-                layer_id, prefix_pages, use_layer_broadcast_comm=True
+                layer_id, prefix_pages_gpu, use_layer_broadcast_comm=True
             )
             self.remote_layer_id = layer_id
             return
 
         broadcast_stream.wait_stream(self.pool.device_module.current_stream())
         with self.pool.device_module.stream(broadcast_stream):
-            if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                layer_transfer_counter.wait_until(layer_transfer_idx)
+            if effective_counter is not None:
+                effective_counter.wait_until(effective_idx)
             self._broadcast_index_pages_from_owner(
                 layer_id,
-                prefix_pages,
+                prefix_pages_gpu,
                 use_layer_broadcast_comm=True,
                 stream=broadcast_stream,
             )
@@ -348,6 +370,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 self._prefetch_done_event.record(broadcast_stream)
         self.pending_remote_layer_id = layer_id
         self.pending_remote_broadcast = True
+        self.pool._pending_uses_nccl_broadcast = True
 
     def prepare_write_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
         """Return the writable kernel-view buffer for newly extended Index-K.
@@ -357,6 +380,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         directly into ``remote_buffer``, eliminating any post-store broadcast.
         """
         local_idx = self.pool._local_layer_idx(layer_id)
+        if not self.pool._should_allocate_index_layer(local_idx):
+            return
         is_owned = self.pool._is_layer_owned(layer_id)
         if (
             self._index_active_pages_compatible()
@@ -437,29 +462,25 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     def get_broadcastable_buffer(self, layer_id: int) -> torch.Tensor:
         local_idx = layer_id - self.pool.start_layer
         is_owned = self.pool._is_layer_owned(layer_id)
+        if not self.pool._should_allocate_index_layer(local_idx):
+            self.remote_layer_id = layer_id
+            return self._kernel_view(
+                self.buffer[local_idx] if is_owned else self.remote_buffer
+            )
         if self.pending_remote_broadcast:
             self._finalize_pending_broadcast(
                 set_remote_layer_id=self.pending_remote_layer_id == layer_id
             )
         if self.remote_layer_id != layer_id:
             active_pages = (
-                (
-                    self.pool._get_active_page_ids()
-                    if hasattr(self.pool, "_get_active_page_ids")
-                    else getattr(self.pool, "_active_page_ids", None)
-                )
+                self.pool._get_active_page_ids()
                 if self._index_active_pages_compatible()
                 else None
             )
             if active_pages is not None:
-                if self.pool._can_use_zero_sm_prefetch():
-                    if not is_owned:
-                        runs = _coalesce_sorted_page_runs(active_pages)
-                        self.pool._dma_copy_index_pages(layer_id, runs, stream=None)
-                else:
-                    self._broadcast_index_pages_from_owner(
-                        layer_id, active_pages, use_layer_broadcast_comm=False
-                    )
+                self._broadcast_index_pages_from_owner(
+                    layer_id, active_pages, use_layer_broadcast_comm=False
+                )
             else:
                 src_tensor = self.buffer[local_idx] if is_owned else None
                 self.pool._broadcast_tensor_from_owner(
@@ -537,6 +558,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
         self.uses_zero_sm_prefetch: bool = False
+        self._direct_dma_ready: bool = False
+        self._parent_has_layer_transfer_counter: bool = False
+        self._parent_counter_is_native: bool = True
+        self._parent_layer_transfer_counter: Optional[LayerDoneCounter] = None
+        self._pending_uses_nccl_broadcast: bool = False
         self._ipc_opened_bases: list[int] = []
         self._remote_kv_ptrs: dict[int, int] = {}
         self._remote_idx_ptrs: dict[int, int] = {}
@@ -544,6 +570,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._idx_page_stride_bytes: int = 0
         self._dma_memcpy_fn = _cu_memcpy_dtod_async
         self._active_prefix_page_ids: Optional[torch.Tensor] = None
+        self._active_prefix_page_ids_gpu: Optional[torch.Tensor] = None
         self._active_prefix_page_runs: Optional[list[tuple[int, int]]] = None
         self._active_page_ids: Optional[torch.Tensor] = None
         self._active_page_ids_resolver: Optional[
@@ -611,6 +638,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     # ---- broadcast plumbing -----------------------------------------------
 
     def _init_layer_broadcast_comm(self) -> None:
+        if self.layer_broadcast_comm is not None:
+            return
         cp_group = get_parallel().attn_cp_group
         if cp_group.world_size <= 1 or cp_group.get_available_pynccl_comm() is None:
             return
@@ -631,41 +660,135 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             f"rank={cp_group.rank_in_group}, world_size={cp_group.world_size}"
         )
 
-    def _can_use_zero_sm_prefetch(
+    def set_parent_has_layer_transfer_counter(
+        self, active: bool, *, is_native: bool = True
+    ) -> None:
+        self._parent_has_layer_transfer_counter = bool(active)
+        self._parent_counter_is_native = bool(is_native) if active else True
+
+    @property
+    def has_pending_nccl_broadcast(self) -> bool:
+        return bool(self._pending_uses_nccl_broadcast)
+
+    @property
+    def _has_direct_dma(self) -> bool:
+        return self._direct_dma_ready or self.uses_zero_sm_prefetch
+
+    def _resolve_effective_counter(
+        self, layer_transfer_counter: Optional[LayerDoneCounter] = None
+    ):
+        if layer_transfer_counter is not None:
+            return layer_transfer_counter
+        own = getattr(self, "layer_transfer_counter", None)
+        if own is not None:
+            return own
+        return getattr(self, "_parent_layer_transfer_counter", None)
+
+    def _has_layer_transfer_counter(
         self, layer_transfer_counter: Optional[LayerDoneCounter] = None
     ) -> bool:
-        """Whether peer copy-engine DMA pull is safe for this layer transfer.
-
-        Direct peer DMA reads the owner's HBM without waiting on the owner's
-        async HiCache L2->L1 load, so fall back to owner-initiated NCCL
-        broadcast whenever a layer transfer counter is active.
-        """
         return (
-            self.uses_zero_sm_prefetch
-            and getattr(self, "layer_transfer_counter", None) is None
-            and layer_transfer_counter is None
+            self._resolve_effective_counter(layer_transfer_counter) is not None
+            or self._parent_has_layer_transfer_counter
         )
+
+    def _has_active_layer_transfer_counter(
+        self, layer_transfer_counter: Optional[LayerDoneCounter] = None
+    ) -> bool:
+        """Whether an in-flight HiCache H2D load-back may race owner reads.
+
+        Native ``LayerDoneCounter`` sets ``consumer_index < 0`` when the current
+        batch queued no host load-back; only ``consumer_index >= 0`` (or a
+        non-native counter) requires cross-rank synchronization against H2D.
+        """
+        counter = self._resolve_effective_counter(layer_transfer_counter)
+        if counter is not None:
+            if _is_native_layer_done_counter(counter):
+                consumer_index = getattr(counter, "consumer_index", None)
+                if isinstance(consumer_index, int):
+                    return consumer_index >= 0
+                return True
+            return True
+        return self._parent_has_layer_transfer_counter
+
+    def _can_use_dma_prefetch(
+        self, layer_transfer_counter: Optional[LayerDoneCounter] = None
+    ) -> bool:
+        """Whether handshake-free direct copy-engine peer DMA pull is safe.
+
+        Safe whenever direct IPC pointers are ready and no HiCache H2D
+        load-back is in flight for the current batch (no counter, or native
+        ``LayerDoneCounter`` with ``consumer_index < 0``). Batches with an
+        active H2D load-back or an external linker counter defer to async NCCL
+        broadcast.
+        """
+        if not self.uses_zero_sm_prefetch:
+            return False
+        return not self._has_active_layer_transfer_counter(layer_transfer_counter)
+
+    def can_zero_sm_prefetch_current_batch(
+        self, layer_transfer_counter: Optional[LayerDoneCounter] = None
+    ) -> bool:
+        """Whether the current batch should take the early zero-SM DMA schedule.
+
+        Low-fragmentation L1-warm batches with direct IPC pointers and no
+        active HiCache load-back run early zero-SM DMA (0 SMs, 0 CPU barriers).
+        Fragmented batches and active HiCache load-back batches skip the early
+        hook and use async NCCL broadcast joined before MegaMoE (0 CPU
+        barriers, 0 SM contention).
+        """
+        if not self._can_use_dma_prefetch(layer_transfer_counter):
+            return False
+        prefix_pages = getattr(self, "_active_prefix_page_ids", None)
+        if prefix_pages is None:
+            return False
+        if prefix_pages.numel() == 0:
+            return True
+        runs = self._get_active_prefix_page_runs()
+        return self._should_use_direct_dma(runs)
+
+    def _should_use_direct_dma(self, runs: list[tuple[int, int]]) -> bool:
+        if not self._has_direct_dma:
+            return False
+        max_runs = envs.SGLANG_DSA_LAYER_SPLIT_DMA_DIRECT_MAX_RUNS.get()
+        return len(runs) <= max_runs
+
+    def _get_prefix_page_ids_gpu(
+        self, page_ids: torch.Tensor
+    ) -> torch.Tensor:
+        if page_ids.device == self.remote_kv_buffer.device:
+            return page_ids
+        if (
+            self._active_prefix_page_ids is page_ids
+            and self._active_prefix_page_ids_gpu is not None
+        ):
+            return self._active_prefix_page_ids_gpu
+        src = page_ids
+        if src.device.type == "cpu" and self.remote_kv_buffer.is_cuda:
+            src = src.pin_memory()
+        gpu_ids = src.to(
+            device=self.remote_kv_buffer.device,
+            dtype=torch.long,
+            non_blocking=True,
+        )
+        if self._active_prefix_page_ids is page_ids:
+            self._active_prefix_page_ids_gpu = gpu_ids
+        return gpu_ids
 
     def _close_layer_dma_ipc(self) -> None:
         self.uses_zero_sm_prefetch = False
+        self._direct_dma_ready = False
+        self._pending_uses_nccl_broadcast = False
         self._remote_kv_ptrs.clear()
         self._remote_idx_ptrs.clear()
         _close_ipc_handles(self._ipc_opened_bases)
 
     def _init_layer_dma_ipc(self) -> None:
-        """Map peer CP ranks' owned KV & Index-K buffers via CUDA IPC for zero-SM copy-engine DMA."""
+        """Initialize single-node peer copy-engine direct DMA via CUDA IPC."""
         if envs.SGLANG_DISABLE_DSA_LAYER_SPLIT_DMA.get():
             return
-        # HiCache registers a per-layer transfer counter after CUDA-graph
-        # capture, permanently disabling zero-SM peer DMA in favor of
-        # owner-initiated NCCL broadcast. Skip zero-SM IPC init up front so
-        # Breakable CUDA Graph capture records the same NCCL broadcast schedule
-        # (including pre-MegaMoE finalize breaks) that runs at replay time.
-        try:
-            if get_memory().enable_hierarchical_cache:
-                return
-        except (RuntimeError, ValueError):
-            pass
+        if self._direct_dma_ready:
+            return
         if self.remote_kv_buffer.device.type != "cuda" or not torch.cuda.is_available():
             return
         cp_group = get_parallel().attn_cp_group
@@ -695,6 +818,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             logger.info("LayerSplit DMA IPC unavailable (cuda.bindings missing): %s", exc)
             return
 
+        world_size = cp_group.world_size
+
+        # 1) Try direct CUDA IPC peer pointers on owned KV & Index-K pools (0-SM path).
         exported_bases: dict[int, bytes] = {}
         kv_exports: dict[int, tuple[bytes, int]] = {}
         idx_exports: dict[int, tuple[bytes, int]] = {}
@@ -719,23 +845,29 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             if not self._is_layer_owned(layer_id):
                 continue
             kv_buf = self.kv_buffer[local_idx]
+            has_idx_layer = self._should_allocate_index_layer(local_idx)
             idx_buf = self.index_key_cache.buffer[local_idx]
-            if (
-                not kv_buf.is_contiguous()
-                or kv_buf.shape != self.remote_kv_buffer.shape
-                or idx_buf.stride(1) != 1
+            if not kv_buf.is_contiguous() or kv_buf.shape != self.remote_kv_buffer.shape:
+                export_ok = False
+                break
+            if has_idx_layer and (
+                idx_buf.stride(1) != 1
                 or idx_buf.stride(0) * idx_buf.element_size() != idx_page_stride
                 or idx_buf.shape != idx_remote.shape
             ):
                 export_ok = False
                 break
             kv_entry = _export_ptr(int(kv_buf.data_ptr()))
-            idx_entry = _export_ptr(int(idx_buf.data_ptr()))
-            if kv_entry is None or idx_entry is None:
+            if kv_entry is None:
                 export_ok = False
                 break
             kv_exports[local_idx] = kv_entry
-            idx_exports[local_idx] = idx_entry
+            if has_idx_layer:
+                idx_entry = _export_ptr(int(idx_buf.data_ptr()))
+                if idx_entry is None:
+                    export_ok = False
+                    break
+                idx_exports[local_idx] = idx_entry
 
         local_meta = {
             "ok": export_ok,
@@ -745,84 +877,102 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             "kv": kv_exports if export_ok else {},
             "idx": idx_exports if export_ok else {},
         }
-        world_size = cp_group.world_size
         all_meta = [None] * world_size
         dist.all_gather_object(all_meta, local_meta, group=cp_group.cpu_group)
-        if not all(
+        same_node = all(
+            m is not None and m["node"] == local_meta["node"] for m in all_meta
+        )
+        if not same_node:
+            logger.info(
+                "LayerSplit DMA IPC disabled (multi-node CP); using NCCL broadcast."
+            )
+            return
+
+        if all(
             m is not None
             and m["ok"]
-            and m["node"] == local_meta["node"]
             and m["kv_page_stride"] == kv_page_stride
             and m["idx_page_stride"] == idx_page_stride
             for m in all_meta
         ):
-            logger.info(
-                "LayerSplit DMA IPC disabled (multi-node or non-IPC allocator); using NCCL broadcast."
-            )
-            return
+            opened_map: dict[tuple[int, bytes], int] = {}
+            opened_bases: list[int] = []
+            remote_kv_ptrs: dict[int, int] = {}
+            remote_idx_ptrs: dict[int, int] = {}
+            open_ok = True
 
-        opened_map: dict[tuple[int, bytes], int] = {}
-        opened_bases: list[int] = []
-        remote_kv_ptrs: dict[int, int] = {}
-        remote_idx_ptrs: dict[int, int] = {}
-        open_ok = True
+            def _open_peer(peer_rank: int, raw: bytes, offset: int) -> Optional[int]:
+                key = (peer_rank, raw)
+                opened_base = opened_map.get(key)
+                if opened_base is None:
+                    h = drv.CUipcMemHandle()
+                    ctypes.memmove(h.getPtr(), raw, 64)
+                    res_open = drv.cuIpcOpenMemHandle(
+                        h, drv.CUipcMem_flags.CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS
+                    )
+                    if res_open[0] != drv.CUresult.CUDA_SUCCESS:
+                        return None
+                    opened_base = int(res_open[1])
+                    opened_map[key] = opened_base
+                    opened_bases.append(opened_base)
+                return opened_base + offset
 
-        def _open_peer(peer_rank: int, raw: bytes, offset: int) -> Optional[int]:
-            key = (peer_rank, raw)
-            opened_base = opened_map.get(key)
-            if opened_base is None:
-                h = drv.CUipcMemHandle()
-                ctypes.memmove(h.getPtr(), raw, 64)
-                res_open = drv.cuIpcOpenMemHandle(
-                    h, drv.CUipcMem_flags.CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS
+            for local_idx in range(self.layer_num):
+                layer_id = self.start_layer + local_idx
+                if self._is_layer_owned(layer_id):
+                    continue
+                owner_rank = self._get_layer_owner_rank(layer_id)
+                owner_meta = all_meta[owner_rank]
+                kv_entry = owner_meta["kv"].get(local_idx)
+                if kv_entry is None:
+                    open_ok = False
+                    break
+                kv_ptr = _open_peer(owner_rank, kv_entry[0], kv_entry[1])
+                if kv_ptr is None:
+                    open_ok = False
+                    break
+                remote_kv_ptrs[local_idx] = kv_ptr
+                if self._should_allocate_index_layer(local_idx):
+                    idx_entry = owner_meta["idx"].get(local_idx)
+                    if idx_entry is None:
+                        open_ok = False
+                        break
+                    idx_ptr = _open_peer(owner_rank, idx_entry[0], idx_entry[1])
+                    if idx_ptr is None:
+                        open_ok = False
+                        break
+                    remote_idx_ptrs[local_idx] = idx_ptr
+
+            open_statuses = [False] * world_size
+            dist.all_gather_object(open_statuses, open_ok, group=cp_group.cpu_group)
+            if all(open_statuses):
+                self._ipc_opened_bases = opened_bases
+                weakref.finalize(self, _close_ipc_handles, opened_bases)
+                self._remote_kv_ptrs = remote_kv_ptrs
+                self._remote_idx_ptrs = remote_idx_ptrs
+                self._kv_page_stride_bytes = kv_page_stride
+                self._idx_page_stride_bytes = idx_page_stride
+                self._direct_dma_ready = True
+            else:
+                _close_ipc_handles(opened_bases)
+                logger.info(
+                    "LayerSplit direct pool IPC open failed; falling back to NCCL broadcast."
                 )
-                if res_open[0] != drv.CUresult.CUDA_SUCCESS:
-                    return None
-                opened_base = int(res_open[1])
-                opened_map[key] = opened_base
-                opened_bases.append(opened_base)
-            return opened_base + offset
 
-        for local_idx in range(self.layer_num):
-            layer_id = self.start_layer + local_idx
-            if self._is_layer_owned(layer_id):
-                continue
-            owner_rank = self._get_layer_owner_rank(layer_id)
-            owner_meta = all_meta[owner_rank]
-            kv_entry = owner_meta["kv"].get(local_idx)
-            idx_entry = owner_meta["idx"].get(local_idx)
-            if kv_entry is None or idx_entry is None:
-                open_ok = False
-                break
-            kv_ptr = _open_peer(owner_rank, kv_entry[0], kv_entry[1])
-            idx_ptr = _open_peer(owner_rank, idx_entry[0], idx_entry[1])
-            if kv_ptr is None or idx_ptr is None:
-                open_ok = False
-                break
-            remote_kv_ptrs[local_idx] = kv_ptr
-            remote_idx_ptrs[local_idx] = idx_ptr
-
-        open_statuses = [False] * world_size
-        dist.all_gather_object(open_statuses, open_ok, group=cp_group.cpu_group)
-        if not all(open_statuses):
-            _close_ipc_handles(opened_bases)
+        self.uses_zero_sm_prefetch = self._direct_dma_ready
+        if self.uses_zero_sm_prefetch:
             logger.info(
-                "LayerSplit DMA IPC peer open failed on at least one rank; falling back to NCCL broadcast."
+                "Initialized LayerSplit DSA copy-engine direct DMA prefetch: "
+                f"rank={cp_group.rank_in_group}, world_size={world_size}, "
+                f"direct_ipc={self._direct_dma_ready} "
+                f"(remote_layers={len(self._remote_kv_ptrs)}, "
+                f"unique_ipc_blocks={len(self._ipc_opened_bases)}), "
+                f"direct_max_runs={envs.SGLANG_DSA_LAYER_SPLIT_DMA_DIRECT_MAX_RUNS.get()}"
             )
-            return
-
-        self._ipc_opened_bases = opened_bases
-        weakref.finalize(self, _close_ipc_handles, opened_bases)
-        self._remote_kv_ptrs = remote_kv_ptrs
-        self._remote_idx_ptrs = remote_idx_ptrs
-        self._kv_page_stride_bytes = kv_page_stride
-        self._idx_page_stride_bytes = idx_page_stride
-        self.uses_zero_sm_prefetch = True
-        logger.info(
-            "Initialized zero-SM CUDA-IPC copy-engine DMA prefetch for layer-split DSA KV: "
-            f"rank={cp_group.rank_in_group}, world_size={world_size}, "
-            f"remote_layers={len(remote_kv_ptrs)}, unique_ipc_blocks={len(opened_bases)}"
-        )
+        else:
+            logger.info(
+                "LayerSplit DMA IPC unavailable; falling back to NCCL broadcast."
+            )
 
     def _get_active_prefix_page_runs(self) -> list[tuple[int, int]]:
         if self._active_prefix_page_runs is None:
@@ -839,6 +989,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         if not runs or self._is_layer_owned(layer_id):
             return
         local_idx = self._local_layer_idx(layer_id)
+        if not self._should_allocate_index_layer(local_idx):
+            return
         src_base = self._remote_idx_ptrs[local_idx]
         dst_base = int(self.index_key_cache.remote_buffer.data_ptr())
         stride = self._idx_page_stride_bytes
@@ -913,6 +1065,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.remote_kv_layer_id = None
         self.index_key_cache.remote_layer_id = None
         self._active_prefix_page_ids = prefix_page_ids
+        self._active_prefix_page_ids_gpu = None
         self._active_prefix_page_runs = prefix_page_runs
         self._active_page_ids = active_page_ids
         self._active_page_ids_resolver = active_page_ids_resolver
@@ -922,7 +1075,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self._active_page_ids is None
             and self._active_page_ids_resolver is not None
         ):
-            self._active_page_ids = self._active_page_ids_resolver()
+            resolved = self._active_page_ids_resolver()
+            if isinstance(resolved, tuple):
+                self._active_page_ids = resolved[0]
+            else:
+                self._active_page_ids = resolved
             self._active_page_ids_resolver = None
         return self._active_page_ids
 
@@ -964,9 +1121,16 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             # standard usage in parallel_state.py.
             with comm.change_state(enable=True):
                 comm.broadcast(tensor, src=owner_rank)
+        elif tensor.is_cuda or getattr(cp_group, "cpu_group", None) is None:
+            # GroupCoordinator.broadcast uses device_group and translates the
+            # group-local owner_rank to cp_group.ranks[owner_rank] (required
+            # under PP > 1 where global rank != local CP rank).
+            cp_group.broadcast(tensor, src=owner_rank)
         else:
+            ranks = getattr(cp_group, "ranks", None)
+            global_src = ranks[owner_rank] if ranks is not None else owner_rank
             torch.distributed.broadcast(
-                tensor, src=owner_rank, group=cp_group.cpu_group
+                tensor, src=global_src, group=cp_group.cpu_group
             )
         return tensor
 
@@ -1041,14 +1205,36 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             tile_ids = page_ids[start:end]
             staging = staging_full[: end - start]
             if src_pages is not None:
-                torch.index_select(src_pages, 0, tile_ids, out=staging)
+                if not copy_active_rows(src_pages, tile_ids, staging, pack=True):
+                    s_view = (
+                        src_pages.view(torch.uint8)
+                        if src_pages.element_size() == 1
+                        else src_pages
+                    )
+                    c_view = (
+                        staging.view(torch.uint8)
+                        if staging.element_size() == 1
+                        else staging
+                    )
+                    torch.index_select(s_view, 0, tile_ids.long(), out=c_view)
             self._broadcast_raw_tensor(
                 staging,
                 owner_rank,
                 use_layer_broadcast_comm=use_layer_broadcast_comm,
             )
             if dst_pages is not None:
-                dst_pages.index_copy_(0, tile_ids, staging)
+                if not copy_active_rows(dst_pages, tile_ids, staging, pack=False):
+                    d_view = (
+                        dst_pages.view(torch.uint8)
+                        if dst_pages.element_size() == 1
+                        else dst_pages
+                    )
+                    c_view = (
+                        staging.view(torch.uint8)
+                        if staging.element_size() == 1
+                        else staging
+                    )
+                    d_view.index_copy_(0, tile_ids.long(), c_view)
 
     # ---- buffer allocation (owned-only + remote scratch) ------------------
 
@@ -1095,6 +1281,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         del self.remote_kv_buffer
         self._kv_staging_buf = None
         self._active_prefix_page_ids = None
+        self._active_prefix_page_ids_gpu = None
         self._active_prefix_page_runs = None
         self._active_page_ids = None
         self._active_page_ids_resolver = None
@@ -1206,6 +1393,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         if self.kv_broadcast_stream is not None:
             self.device_module.current_stream().wait_stream(self.kv_broadcast_stream)
         self.pending_remote_kv_broadcast = False
+        index_key_cache = getattr(self, "index_key_cache", None)
+        if not getattr(index_key_cache, "pending_remote_broadcast", False):
+            self._pending_uses_nccl_broadcast = False
         if set_remote_layer_id and self.pending_remote_kv_layer_id is not None:
             self.remote_kv_layer_id = self.pending_remote_kv_layer_id
         self.pending_remote_kv_layer_id = None
@@ -1228,19 +1418,104 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         if getattr(index_key_cache, "pending_remote_broadcast", False):
             index_key_cache._finalize_pending_broadcast(set_remote_layer_id=True)
 
+    def _record_index_prefetch_done(self, stream) -> None:
+        index_key_cache = getattr(self, "index_key_cache", None)
+        if index_key_cache is None or stream is None:
+            return
+        if index_key_cache._prefetch_done_event is None and hasattr(
+            self.device_module, "Event"
+        ):
+            index_key_cache._prefetch_done_event = self.device_module.Event()
+        if index_key_cache._prefetch_done_event is not None:
+            index_key_cache._prefetch_done_event.record(stream)
+
+    def _prefetch_via_dma(
+        self,
+        layer_id: int,
+        prefix_pages: torch.Tensor,
+        *,
+        layer_transfer_counter: Optional[LayerDoneCounter] = None,
+        layer_transfer_idx: Optional[int] = None,
+        include_kv: bool = True,
+    ) -> None:
+        """Handshake-free direct copy-engine peer DMA prefetch for Index-K and latent KV."""
+        local_idx = self._local_layer_idx(layer_id)
+        index_key_cache = getattr(self, "index_key_cache", None)
+        need_idx = False
+        if (
+            index_key_cache is not None
+            and index_key_cache._index_active_pages_compatible()
+        ):
+            if not self._should_allocate_index_layer(local_idx):
+                index_key_cache.remote_layer_id = layer_id
+            else:
+                if (
+                    index_key_cache.pending_remote_broadcast
+                    and index_key_cache.pending_remote_layer_id != layer_id
+                ):
+                    index_key_cache._finalize_pending_broadcast(
+                        set_remote_layer_id=False
+                    )
+                if index_key_cache.remote_layer_id != layer_id and not (
+                    index_key_cache.pending_remote_broadcast
+                    and index_key_cache.pending_remote_layer_id == layer_id
+                ):
+                    need_idx = True
+        need_kv = (
+            include_kv
+            and self.remote_kv_layer_id != layer_id
+            and not (
+                self.pending_remote_kv_broadcast
+                and self.pending_remote_kv_layer_id == layer_id
+            )
+        )
+        if not need_idx and not need_kv:
+            return
+
+        runs = self._get_active_prefix_page_runs()
+        if not runs or self._is_layer_owned(layer_id):
+            if need_idx:
+                index_key_cache.remote_layer_id = layer_id
+            if need_kv:
+                self.remote_kv_layer_id = layer_id
+            return
+
+        broadcast_stream = getattr(self, "kv_broadcast_stream", None)
+        if broadcast_stream is None:
+            if need_idx:
+                self._dma_copy_index_pages(layer_id, runs, stream=None)
+                index_key_cache.remote_layer_id = layer_id
+            if need_kv:
+                self._dma_copy_kv_pages(layer_id, runs, stream=None)
+                self.remote_kv_layer_id = layer_id
+            return
+        broadcast_stream.wait_stream(self.device_module.current_stream())
+        with self.device_module.stream(broadcast_stream):
+            if need_idx:
+                self._dma_copy_index_pages(layer_id, runs, stream=broadcast_stream)
+                self._record_index_prefetch_done(broadcast_stream)
+            if need_kv:
+                self._dma_copy_kv_pages(layer_id, runs, stream=broadcast_stream)
+        if need_idx:
+            index_key_cache.pending_remote_layer_id = layer_id
+            index_key_cache.pending_remote_broadcast = True
+        if need_kv:
+            self.pending_remote_kv_layer_id = layer_id
+            self.pending_remote_kv_broadcast = True
+
     def prefetch_kv_buffer(
         self,
         layer_id: int,
         layer_transfer_counter: Optional[LayerDoneCounter] = None,
         layer_transfer_idx: Optional[int] = None,
     ) -> None:
-        """Kick off an async owner-broadcast of ``layer_id``'s latent KV.
+        """Kick off an async owner-broadcast or peer DMA pull of ``layer_id``'s prefix KV.
 
         Called ahead of the layer's attention so the remote scratch buffer is
         ready by the time a non-owner rank reads it (see the prefetch wiring in
         ``DeepseekV2DecoderLayer`` / ``KimiK3LinearModel``). When active pages
         are scoped to the current forward batch, only cached prefix pages are
-        broadcast (0 bytes on a cold first chunk); newly extended tokens are
+        transferred (0 bytes on a cold first chunk); newly extended tokens are
         written locally by ``set_mla_kv_buffer`` (and ``prepare_write_buffer``
         for Index-K).
         """
@@ -1255,6 +1530,34 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             and self.pending_remote_kv_layer_id != layer_id
         ):
             self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+
+        prefix_pages = getattr(self, "_active_prefix_page_ids", None)
+        if prefix_pages is not None and self.can_zero_sm_prefetch_current_batch(
+            layer_transfer_counter
+        ):
+            if prefix_pages.numel() == 0:
+                index_key_cache = getattr(self, "index_key_cache", None)
+                if (
+                    index_key_cache is not None
+                    and index_key_cache._index_active_pages_compatible()
+                ):
+                    if (
+                        index_key_cache.pending_remote_broadcast
+                        and index_key_cache.pending_remote_layer_id != layer_id
+                    ):
+                        index_key_cache._finalize_pending_broadcast(
+                            set_remote_layer_id=False
+                        )
+                    index_key_cache.remote_layer_id = layer_id
+                self.remote_kv_layer_id = layer_id
+                return
+            self._prefetch_via_dma(
+                layer_id,
+                prefix_pages,
+                layer_transfer_counter=layer_transfer_counter,
+                layer_transfer_idx=layer_transfer_idx,
+            )
+            return
 
         # Prefetch Index-K first on the same broadcast stream (with its own
         # completion event) so the Indexer can proceed while latent-KV
@@ -1274,57 +1577,50 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         ):
             return
 
-        prefix_pages = getattr(self, "_active_prefix_page_ids", None)
         broadcast_stream = getattr(self, "kv_broadcast_stream", None)
+        local_idx = self._local_layer_idx(layer_id)
+        effective_counter = (
+            layer_transfer_counter
+            if layer_transfer_counter is not None
+            else getattr(self, "layer_transfer_counter", None)
+        )
+        effective_idx = (
+            layer_transfer_idx if layer_transfer_idx is not None else local_idx
+        )
         if prefix_pages is not None:
             if prefix_pages.numel() == 0:
                 self.remote_kv_layer_id = layer_id
                 return
-            if self._can_use_zero_sm_prefetch(layer_transfer_counter):
-                if self._is_layer_owned(layer_id):
-                    self.remote_kv_layer_id = layer_id
-                    return
-                runs = self._get_active_prefix_page_runs()
-                if not runs:
-                    self.remote_kv_layer_id = layer_id
-                    return
-                if broadcast_stream is None:
-                    self._dma_copy_kv_pages(layer_id, runs, stream=None)
-                    self.remote_kv_layer_id = layer_id
-                    return
-                broadcast_stream.wait_stream(self.device_module.current_stream())
-                with self.device_module.stream(broadcast_stream):
-                    self._dma_copy_kv_pages(layer_id, runs, stream=broadcast_stream)
-                self.pending_remote_kv_layer_id = layer_id
-                self.pending_remote_kv_broadcast = True
-                return
+            prefix_pages_gpu = self._get_prefix_page_ids_gpu(prefix_pages)
             if self.layer_broadcast_comm is None or broadcast_stream is None:
-                if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                    layer_transfer_counter.wait_until(layer_transfer_idx)
+                if effective_counter is not None:
+                    effective_counter.wait_until(effective_idx)
                 self._broadcast_kv_pages_from_owner(
-                    layer_id, prefix_pages, use_layer_broadcast_comm=True
+                    layer_id, prefix_pages_gpu, use_layer_broadcast_comm=True
                 )
                 self.remote_kv_layer_id = layer_id
                 return
             broadcast_stream.wait_stream(self.device_module.current_stream())
             with self.device_module.stream(broadcast_stream):
-                if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                    layer_transfer_counter.wait_until(layer_transfer_idx)
+                if effective_counter is not None:
+                    effective_counter.wait_until(effective_idx)
                 self._broadcast_kv_pages_from_owner(
                     layer_id,
-                    prefix_pages,
+                    prefix_pages_gpu,
                     use_layer_broadcast_comm=True,
                     stream=broadcast_stream,
                 )
             self.pending_remote_kv_layer_id = layer_id
             self.pending_remote_kv_broadcast = True
+            self._pending_uses_nccl_broadcast = True
             return
 
-        local_idx = self._local_layer_idx(layer_id)
         src_tensor = (
             self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
         )
         if self.layer_broadcast_comm is None or broadcast_stream is None:
+            if effective_counter is not None:
+                effective_counter.wait_until(effective_idx)
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
@@ -1336,8 +1632,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
         broadcast_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(broadcast_stream):
-            if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                layer_transfer_counter.wait_until(layer_transfer_idx)
+            if effective_counter is not None:
+                effective_counter.wait_until(effective_idx)
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
@@ -1346,6 +1642,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             )
         self.pending_remote_kv_layer_id = layer_id
         self.pending_remote_kv_broadcast = True
+        self._pending_uses_nccl_broadcast = True
 
     def _get_broadcastable_kv_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pending_remote_kv_broadcast:
@@ -1353,20 +1650,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 set_remote_layer_id=self.pending_remote_kv_layer_id == layer_id
             )
         if self.remote_kv_layer_id != layer_id:
-            active_pages = (
-                self._get_active_page_ids()
-                if hasattr(self, "_get_active_page_ids")
-                else getattr(self, "_active_page_ids", None)
-            )
+            active_pages = self._get_active_page_ids()
             if active_pages is not None:
-                if self._can_use_zero_sm_prefetch():
-                    if not self._is_layer_owned(layer_id):
-                        runs = _coalesce_sorted_page_runs(active_pages)
-                        self._dma_copy_kv_pages(layer_id, runs, stream=None)
-                else:
-                    self._broadcast_kv_pages_from_owner(
-                        layer_id, active_pages, use_layer_broadcast_comm=True
-                    )
+                self._broadcast_kv_pages_from_owner(
+                    layer_id, active_pages, use_layer_broadcast_comm=True
+                )
             else:
                 local_idx = self._local_layer_idx(layer_id)
                 src_tensor = (
@@ -1544,15 +1832,6 @@ def _unique_physical_pages_with_runs(
     return torch.unique(pages, sorted=True), None
 
 
-def _unique_physical_pages(
-    slot_chunks: list[torch.Tensor],
-    page_size: int,
-    device: torch.device | str,
-) -> torch.Tensor:
-    pages, _ = _unique_physical_pages_with_runs(slot_chunks, page_size, device)
-    return pages
-
-
 def _extract_layer_split_page_plan_impl(
     req_to_token: torch.Tensor,
     forward_batch,
@@ -1616,8 +1895,8 @@ def _extract_layer_split_page_plan_impl(
         prefer_cpu_tensor=prefer_cpu_tensor,
     )
 
-    def _resolve_active_pages() -> torch.Tensor:
-        pages, _ = _unique_physical_pages_with_runs(
+    def _resolve_active_pages() -> tuple[torch.Tensor, Optional[list[tuple[int, int]]]]:
+        return _unique_physical_pages_with_runs(
             active_chunks,
             page_size,
             device,
@@ -1628,58 +1907,8 @@ def _extract_layer_split_page_plan_impl(
             get_gpu_scratch_fn=get_gpu_scratch_fn,
             prefer_cpu_tensor=False,
         )
-        return pages
 
     return prefix_pages, _resolve_active_pages, prefix_runs
-
-
-def extract_layer_split_page_plan(
-    req_to_token: torch.Tensor,
-    forward_batch,
-    *,
-    page_size: int,
-    device: torch.device | str,
-) -> tuple[
-    Optional[torch.Tensor], Optional[Callable[[], Optional[torch.Tensor]]]
-]:
-    """Compute ``(prefix_page_ids, active_page_ids_resolver)`` for a batch.
-
-    ``prefix_page_ids`` is computed eagerly (0 GPU ops on cold chunks where all
-    prefix lengths are 0). ``active_page_ids`` is resolved lazily only if an
-    unprefetched fallback broadcast actually needs it, eliminating an
-    unnecessary per-step GPU ``torch.unique`` synchronization on the hot path.
-    """
-    prefix_pages, active_resolver, _ = _extract_layer_split_page_plan_impl(
-        req_to_token,
-        forward_batch,
-        page_size=page_size,
-        device=device,
-    )
-    return prefix_pages, active_resolver
-
-
-def extract_layer_split_active_pages(
-    req_to_token: torch.Tensor,
-    forward_batch,
-    *,
-    page_size: int,
-    device: torch.device | str,
-) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """Compute deduplicated ``(prefix_page_ids, active_page_ids)`` for a batch.
-
-    Returns ``(None, None)`` when active-page narrowing does not apply (non-extend
-    batches or missing CPU length metadata), telling the pool to fall back to
-    ordinary full-buffer broadcasts.
-    """
-    prefix_pages, active_resolver = extract_layer_split_page_plan(
-        req_to_token,
-        forward_batch,
-        page_size=page_size,
-        device=device,
-    )
-    if active_resolver is None:
-        return None, None
-    return prefix_pages, active_resolver()
 
 
 @contextmanager
@@ -1713,7 +1942,7 @@ def layer_split_active_pages_scope(
     get_pinned_fn = getattr(layer_split_pool, "_get_page_plan_pinned", None)
     get_gpu_scratch_fn = getattr(layer_split_pool, "_get_page_plan_gpu_scratch", None)
     write_event = getattr(req_to_token_pool, "_write_event", None)
-    prefer_cpu_tensor = bool(getattr(layer_split_pool, "uses_zero_sm_prefetch", False))
+    prefer_cpu_tensor = bool(getattr(layer_split_pool, "_has_direct_dma", False))
 
     prefix_pages, active_resolver, prefix_runs = _extract_layer_split_page_plan_impl(
         req_to_token_pool.req_to_token,

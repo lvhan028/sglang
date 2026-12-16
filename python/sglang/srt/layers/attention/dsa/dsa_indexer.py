@@ -1330,26 +1330,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q = q[:num_tokens]
             return self._fused_q_quant(q, weights_raw, positions)
 
-        # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
+        # Two overlap stages: wq_b GEMM (current) || wk_weights_proj GEMM (alt),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
-        # wait_stream calls are ordered by issue position so each side waits only
-        # on the GEMMs it consumes, not on the other side's fused kernel.
+        # Keeping wq_b on current_stream ensures q (passed through uncopied by
+        # Fp4Indexer._fused_q_quant to paged MQA on current_stream) is owned by
+        # current_stream, while key stays on alt_stream. Only weights_raw
+        # crosses from alt_stream to current_stream and is protected via
+        # record_stream so subsequent alt_stream ops (e.g. forward_mla's
+        # q_b_proj during CUDA-graph capture) cannot reuse its storage early.
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
 
-        key, weights_raw = self._fused_k_weights(x)
+        q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
         if num_tokens is not None:
-            key = key[:num_tokens]
-            weights_raw = weights_raw[:num_tokens]
+            q = q[:num_tokens]
 
-        # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
+            key, weights_raw = self._fused_k_weights(x)
             if num_tokens is not None:
-                q = q[:num_tokens]
+                key = key[:num_tokens]
+                weights_raw = weights_raw[:num_tokens]
 
         current_stream.wait_stream(self.alt_stream)
-        self.alt_stream.wait_stream(current_stream)
+        weights_raw.record_stream(current_stream)
         q_fp8, weights = self._fused_q_quant(q, weights_raw, positions)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
@@ -2660,7 +2663,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and not is_cp_active(forward_batch)
         ):
             q_fp8, weights = self._fused_q_prepare_and_store(
-                x, q_lora, positions, forward_batch, layer_id, act_quant
+                x,
+                q_lora,
+                positions,
+                forward_batch,
+                layer_id,
+                act_quant,
+                enable_dual_stream=enable_dual_stream,
             )
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora

@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.pool_host.direct_pages import copy_pages_direct
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
@@ -371,13 +372,14 @@ class DSAIndexerPoolHost(HostKVCache):
                     page_size=1,
                 )
             elif self.layout == "page_first_direct":
-                transfer_kv_per_layer_direct_pf_lf(
-                    src_ptrs=[self.index_k_with_scale_buffer],
-                    dst_ptrs=[self.packed_device_index_buffers[host_layer_id]],
+                copy_pages_direct(
+                    src=self.index_k_with_scale_buffer,
+                    dst=self.packed_device_index_buffers[host_layer_id],
                     src_indices=host_page_indices,
                     dst_indices=device_page_indices,
                     layer_id=host_layer_id,
                     page_size=1,
+                    copy_pages=transfer_kv_per_layer_direct_pf_lf,
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

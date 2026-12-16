@@ -544,8 +544,23 @@ class TpModelWorker(BaseTpWorker):
         self.hicache_layer_transfer_counter = counter
 
     def set_hicache_consumer(self, consumer_index: int):
-        if self.hicache_layer_transfer_counter is not None:
-            self.hicache_layer_transfer_counter.set_consumer(consumer_index)
+        counter = self.hicache_layer_transfer_counter
+        if counter is None:
+            return
+        counter.set_consumer(consumer_index)
+        if consumer_index < 0 or not torch.cuda.is_available():
+            return
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        if (
+            isinstance(counter, LayerDoneCounter)
+            and counter.events[consumer_index].has_merged_copies
+        ):
+            # Merged copies are queued in milliseconds; wait for the whole load
+            # only when this batch actually submitted merged 2D page copies.
+            torch.cuda.current_stream().wait_event(
+                counter.events[consumer_index].finish_event
+            )
 
     def get_worker_info(self):
         # The runner already reports logical DCP capacity.

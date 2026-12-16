@@ -83,6 +83,7 @@ class LayerLoadingEvent:
         self._num_layers = num_layers
         self.load_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()  # start event on controller stream
+        self.has_merged_copies = False
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
@@ -110,6 +111,7 @@ class LayerDoneCounter:
         assert self.events[self.producer_index].finish_event.query(), (
             "Producer finish event should be ready before being reused."
         )
+        self.events[self.producer_index].has_merged_copies = False
         return self.producer_index
 
     def set_consumer(self, index: int):
@@ -1266,12 +1268,18 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
-        completion = self.l2_transfer_engine.submit_host_to_device(
-            transfers,
-            start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
-            transfer_layer_id_max=self.transfer_layer_id_max,
+        from sglang.srt.mem_cache.pool_host.direct_pages import (
+            track_merged_page_copies,
         )
+
+        with track_merged_page_copies() as merge_tracker:
+            completion = self.l2_transfer_engine.submit_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
+            )
+        producer_event.has_merged_copies = merge_tracker.merged
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(

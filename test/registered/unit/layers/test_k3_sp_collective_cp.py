@@ -428,6 +428,132 @@ class TestK3SpCollectiveCPMode(CustomTestCase):
                 )
             )
 
+    def test_kda_cp_gate_norm_fallback_vs_seq_order_fast_path(self):
+        from sglang.srt.models import kimi_k3
+
+        def _run_case(*, tokens: int, gathered_rows: int, can_rs: bool):
+            heads, head_dim = 4, 128
+            seq_out = torch.randn((1, tokens, heads, head_dim), dtype=torch.bfloat16)
+            gate_flat = torch.randn((tokens, heads * head_dim), dtype=torch.bfloat16)
+            norm_calls = []
+            fused_calls = []
+            reorder_calls = []
+
+            def fake_o_norm(x, g):
+                norm_calls.append(x.shape)
+                return x
+
+            def fake_cp_gate_norm(x, g, w, eps, cp_size, out_rows):
+                fused_calls.append((x.shape, cp_size, out_rows))
+                return torch.zeros((out_rows, heads * head_dim), dtype=torch.bfloat16)
+
+            def fake_reorder(x, fb, rows):
+                reorder_calls.append((x.shape, rows))
+                return x
+
+            class _Norm:
+                activation = "sigmoid"
+                bias = None
+                weight = torch.ones(head_dim, dtype=torch.bfloat16)
+                eps = 1e-6
+
+                def __call__(self, x, g):
+                    return fake_o_norm(x, g)
+
+            attn_mod = SimpleNamespace(
+                _kda_hip_fused_decode_ready=False,
+                _kda_fused_decode_ready=False,
+                do_fuse_qkvbfg=False,
+                use_full_rank_gate=False,
+                head_dim=head_dim,
+                head_group="tp",
+                all_reduce_fusion=False,
+                hidden_size=7168,
+                _sp_o_proj_routed=True,
+                forward_qkvbfg=lambda hs: (
+                    None,
+                    torch.zeros((tokens, heads), dtype=torch.bfloat16),
+                    torch.zeros((tokens, heads * head_dim), dtype=torch.bfloat16),
+                    gate_flat,
+                ),
+                attn=lambda fb, **kw: seq_out,
+                o_norm=_Norm(),
+            )
+
+            mode = SimpleNamespace(
+                is_decode=lambda: False,
+                is_target_verify=lambda: False,
+                is_context_parallel_extend=lambda: True,
+            )
+            fb = SimpleNamespace(
+                forward_mode=mode,
+                logical_forward_mode=mode,
+                attn_cp_metadata=SimpleNamespace(gather_index=None),
+            )
+            hidden_states = torch.zeros((gathered_rows, 7168), dtype=torch.bfloat16)
+
+            with (
+                torch.no_grad(),
+                patch.object(
+                    kimi_k3, "cp_interleave_to_sequence_order", return_value=hidden_states[:tokens]
+                ),
+                patch.object(kimi_k3, "is_interleave_extend", return_value=True),
+                patch.object(
+                    kimi_k3.k3_sp_collective,
+                    "can_cp_reduce_scatter",
+                    return_value=can_rs,
+                ),
+                patch.object(
+                    kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+                ),
+                patch.object(
+                    kimi_k3, "get_parallel", return_value=SimpleNamespace(attn_cp_size=4)
+                ),
+                patch.object(kimi_k3, "cp_gate_norm", side_effect=fake_cp_gate_norm),
+                patch.object(
+                    kimi_k3, "cp_sequence_to_interleave_order", side_effect=fake_reorder
+                ),
+            ):
+                out = kimi_k3.KimiK3DeltaAttention.forward_pre_o_proj(
+                    attn_mod,
+                    hidden_states=hidden_states,
+                    positions=None,
+                    forward_batch=fb,
+                    zero_allocator=None,
+                )
+            return out, fb, norm_calls, fused_calls, reorder_calls
+
+        # 1) Unpadded T % 4 == 0 + sp_collective eligible -> keep contiguous o_norm
+        #    and sequence-order interleaved RS fast path (no cp_gate_norm, no reorder).
+        out, fb, norm_calls, fused_calls, reorder_calls = _run_case(
+            tokens=16, gathered_rows=16, can_rs=True
+        )
+        self.assertEqual(out.shape, (16, 512))
+        self.assertTrue(getattr(fb, "_cp_o_proj_in_sequence_order", False))
+        self.assertEqual(len(norm_calls), 1)
+        self.assertEqual(fused_calls, [])
+        self.assertEqual(reorder_calls, [])
+
+        # 2) Padded T % 4 != 0 -> fuse o_norm + zero-pad + rank-major into cp_gate_norm!
+        out, fb, norm_calls, fused_calls, reorder_calls = _run_case(
+            tokens=13, gathered_rows=16, can_rs=True
+        )
+        self.assertEqual(out.shape, (16, 512))
+        self.assertFalse(getattr(fb, "_cp_o_proj_in_sequence_order", False))
+        self.assertEqual(norm_calls, [])
+        self.assertEqual(fused_calls, [((1, 13, 4, 128), 4, 16)])
+        self.assertEqual(reorder_calls, [])
+
+        # 3) T % 4 == 0 but outside sp_collective bounds -> also fuse into cp_gate_norm!
+        out, fb, norm_calls, fused_calls, reorder_calls = _run_case(
+            tokens=16, gathered_rows=16, can_rs=False
+        )
+        self.assertEqual(out.shape, (16, 512))
+        self.assertFalse(getattr(fb, "_cp_o_proj_in_sequence_order", False))
+        self.assertEqual(norm_calls, [])
+        self.assertEqual(fused_calls, [((1, 16, 4, 128), 4, 16)])
+        self.assertEqual(reorder_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

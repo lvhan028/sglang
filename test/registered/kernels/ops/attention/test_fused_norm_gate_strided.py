@@ -4,6 +4,7 @@ KDA) must give the same gated RMSNorm as a contiguous one, without a copy."""
 import pytest
 import torch
 
+from sglang.kernels.ops.attention.fla.cp_gated_norm import cp_gate_norm
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -131,6 +132,40 @@ def test_strided_gate_launches_no_copy():
         e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
     ]
     assert kernels and not any("copy" in k for k in kernels), kernels
+
+
+@pytest.mark.parametrize(
+    "tokens,cp_size,width",
+    [(1, 2, 64), (9, 4, 256), (13, 4, 128), (32, 8, 128), (33, 8, 128), (17, 16, 128)],
+)
+@torch.inference_mode()
+def test_cp_gate_norm_rank_major(tokens, cp_size, width):
+    torch.manual_seed(tokens)
+    norm = FusedRMSNormGated(
+        width, activation="sigmoid", device="cuda", dtype=torch.bfloat16
+    )
+    torch.nn.init.normal_(norm.weight, 1.0, 0.1)
+    x = torch.randn(1, tokens, _HEADS, width, device="cuda", dtype=torch.bfloat16)
+    gate = _strided_gate(tokens) if width == _HEAD_DIM else torch.randn_like(x)
+    rows = (tokens + cp_size - 1) // cp_size * cp_size
+    expected = x.new_zeros((rows, _HEADS * width))
+    expected[:tokens] = norm(x.clone(), gate).view(tokens, -1)
+    expected = (
+        expected.view(-1, cp_size, _HEADS * width).transpose(0, 1).reshape(rows, -1)
+    )
+    actual = cp_gate_norm(x, gate, norm.weight, norm.eps, cp_size, rows)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_cp_gate_norm_fallback():
+    gate = _strided_gate(9)
+    x = torch.randn_like(gate)
+    weight = x.new_ones(_HEAD_DIM)
+    assert cp_gate_norm(x, gate, weight, 1e-5, 8, 8) is None
+    assert cp_gate_norm(x, gate, weight, 1e-5, 8, 15) is None
+    assert cp_gate_norm(x, gate.float(), weight, 1e-5, 8, 16) is None
+    assert cp_gate_norm(x[:, ::2], gate[:, ::2], weight, 1e-5, 8, 16) is None
 
 
 if __name__ == "__main__":

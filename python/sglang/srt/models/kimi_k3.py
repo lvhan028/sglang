@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.ops.attention.fla.cp_gated_norm import cp_gate_norm
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
@@ -2669,18 +2670,20 @@ class KimiK3DeltaAttention(nn.Module):
             fused_onorm = self.attn._k3_onorm_consumed
         if defer_f_b:
             self.attn._k3_deferred_f_b = False
-        if not fused_onorm:
-            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
-        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
-        # Back to the boundary's interleave rows before o_proj, whose input is
-        # narrower than its output; o_proj is row-wise. When K3's CP collective
-        # consumes sequence-ordered rows directly, skip the reorder and let
-        # o_proj write sequence-ordered rows into its symmetric output buffer.
-        if (
+        seq_tokens = (
+            core_attn_out.shape[-3]
+            if core_attn_out.ndim >= 3
+            else core_attn_out.shape[0]
+        )
+        # When K3's CP collective consumes sequence-ordered rows directly
+        # (unpadded T % cp_size == 0 within tuning bounds), keep contiguous
+        # sequence-order o_norm writes and skip reordering completely.
+        # Otherwise (padded T % cp_size != 0 or NCCL fallback), fuse padded
+        # rank-major reordering directly into gated RMSNorm before o_proj.
+        keep_seq_order = (
             is_interleave_extend(forward_batch)
             and forward_batch.attn_cp_metadata.gather_index is None
-            and core_attn_out.shape[0] == gathered_rows
+            and seq_tokens == gathered_rows
             and self.head_group == "tp"
             and not self.all_reduce_fusion
             and k3_sp_collective.can_cp_reduce_scatter(
@@ -2690,7 +2693,33 @@ class KimiK3DeltaAttention(nn.Module):
                 self.hidden_size,
                 allow_pull=self._sp_o_proj_routed,
             )
-        ):
+        )
+        rank_major = None
+        if not fused_onorm:
+            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            if (
+                not keep_seq_order
+                and is_interleave_extend(forward_batch)
+                and forward_batch.attn_cp_metadata.gather_index is None
+                and get_platform().is_cuda
+                and not torch.is_grad_enabled()
+                and self.o_norm.activation == "sigmoid"
+                and self.o_norm.bias is None
+            ):
+                rank_major = cp_gate_norm(
+                    core_attn_out,
+                    norm_gate,
+                    self.o_norm.weight,
+                    self.o_norm.eps,
+                    get_parallel().attn_cp_size,
+                    gathered_rows,
+                )
+            if rank_major is None:
+                core_attn_out = self.o_norm(core_attn_out, norm_gate)
+        if rank_major is not None:
+            return rank_major
+        core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+        if keep_seq_order:
             forward_batch._cp_o_proj_in_sequence_order = True
             return core_attn_out
         return cp_sequence_to_interleave_order(

@@ -572,6 +572,7 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # ACKs, giving a side-effect-free probe of the receive loop.
         m.request_status = {}
         m._socket_send_locks = {}
+        m._socket_lock = threading.Lock()
 
         def _connect(endpoint, is_ipv6=False):
             m._socket_send_locks.setdefault(endpoint, threading.Lock())
@@ -832,6 +833,100 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
                         runner.init_decode_cuda_graph.assert_called_once_with()
                 finally:
                     rc.reset_context()
+
+
+@unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")
+class TestMooncakeZmqSocketSendLock(unittest.TestCase):
+    """Verify per-endpoint lock wraps both _connect (disconnect close/reopen)
+    and send_multipart with lock order endpoint_lock -> _socket_lock."""
+
+    def test_concurrent_disconnect_serializes_close_after_active_send(self):
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+
+        m = MooncakeKVManager.__new__(MooncakeKVManager)
+        m._socket_cache = {}
+        m._monitor_cache = {}
+        m._socket_send_locks = {}
+        m._socket_lock = threading.Lock()
+        m._zmq_ctx = MagicMock()
+        m.defer_decode_allocation = False
+
+        endpoint = "tcp://127.0.0.1:5555"
+        events = []
+        send_started = threading.Event()
+        allow_send_finish = threading.Event()
+
+        class FakeSocket:
+            def __init__(self, label):
+                self.label = label
+                self.closed = False
+
+            def send_multipart(self, parts):
+                events.append(f"{self.label}:send_start")
+                if self.label == "old":
+                    send_started.set()
+                    self.assert_not_closed()
+                    allow_send_finish.wait(timeout=5.0)
+                    self.assert_not_closed()
+                events.append(f"{self.label}:send_end")
+
+            def assert_not_closed(self):
+                if self.closed:
+                    raise AssertionError("socket closed during active send_multipart")
+
+            def close(self, linger=0):
+                self.closed = True
+                events.append(f"{self.label}:close")
+
+        old_sock = FakeSocket("old")
+        new_sock = FakeSocket("new")
+        monitor = MagicMock()
+        # First _connect sees connected (zmq.Again), second sees EVENT_DISCONNECTED.
+        monitor.recv_multipart.side_effect = [zmq.Again(), [b"disconnected"]]
+        m._socket_cache[endpoint] = old_sock
+        m._monitor_cache[endpoint] = monitor
+        m._zmq_ctx.socket.return_value = new_sock
+        new_sock.setsockopt = MagicMock()
+        new_sock.connect = MagicMock()
+        new_sock.get_monitor_socket = MagicMock(return_value=MagicMock())
+
+        errors = []
+
+        def sender_a():
+            try:
+                m._send_multipart_locked(endpoint, [b"a"])
+            except Exception as exc:
+                errors.append(exc)
+
+        def sender_b():
+            try:
+                m._send_multipart_locked(endpoint, [b"b"])
+            except Exception as exc:
+                errors.append(exc)
+
+        ta = threading.Thread(target=sender_a)
+        ta.start()
+        self.assertTrue(send_started.wait(timeout=5.0))
+
+        tb = threading.Thread(target=sender_b)
+        tb.start()
+        time.sleep(0.05)
+        self.assertFalse(old_sock.closed)
+        allow_send_finish.set()
+        ta.join(timeout=5.0)
+        tb.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            events,
+            [
+                "old:send_start",
+                "old:send_end",
+                "old:close",
+                "new:send_start",
+                "new:send_end",
+            ],
+        )
 
 
 if __name__ == "__main__":

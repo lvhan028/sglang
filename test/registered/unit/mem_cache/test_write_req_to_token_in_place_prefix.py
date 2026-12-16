@@ -163,7 +163,7 @@ class _FakeTreeCache:
 
 def _pool(device, size=8):
     pool = ReqToTokenPool(
-        size=size, row_width=64, device=device, enable_memory_saver=False
+        size=size, max_context_len=64, device=device, enable_memory_saver=False
     )
     pool.req_to_token.fill_(_UNSET)
     return pool

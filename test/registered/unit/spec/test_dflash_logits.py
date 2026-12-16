@@ -479,6 +479,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
         _accept_bonus_buffer_slot=0,
         _accept_len_buf=None,
         _selector_sample=None,
+        _megakernel_bcast=None,
         _tp_sync=SimpleNamespace(sync=lambda site, tensor: None),
     )
     for name in ("_ensure_accept_bonus_buffers", "_next_accept_bonus_buffers"):

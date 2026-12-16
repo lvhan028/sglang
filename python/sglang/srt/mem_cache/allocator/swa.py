@@ -168,6 +168,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return self._swa_req_ring
 
     @property
+    def frees_act_at_once(self) -> bool:
+        return (
+            self.full_attn_allocator.frees_act_at_once
+            or self.swa_attn_allocator.frees_act_at_once
+        )
+
+    @property
     def swa_ring_cost_tokens(self) -> int:
         return self._swa_ring_cost
 

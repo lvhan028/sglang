@@ -11,6 +11,8 @@ from array import array
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
@@ -449,6 +451,64 @@ class _WriteBackBatchingSuite:
         self.assertIn(("sync", 0), cc2.log)
         self.assertEqual(len(cache2._fenced_write_acks), 0)
         self.assertEqual(release_order, ["wait_fenced", "destroy"])
+
+    def test_hisparse_and_chain_allocators_declare_frees_act_at_once(self):
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            DeepSeekV4HiSparseTokenToKVPoolAllocator,
+            HiSparseTokenToKVPoolAllocator,
+        )
+        from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
+
+        self.assertTrue(HiSparseTokenToKVPoolAllocator.frees_act_at_once)
+        self.assertTrue(DeepSeekV4HiSparseTokenToKVPoolAllocator.frees_act_at_once)
+        self.assertTrue(ChainAllocator.frees_act_at_once)
+
+    def test_alloc_for_decode_default_fused_write_records_write_event(self):
+        from sglang.srt.mem_cache import allocation as alloc_mod
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        recorded = []
+
+        class _PlainPool(ReqToTokenPool):
+            def __init__(self):
+                self.req_to_token = torch.zeros((4, 8), dtype=torch.int32)
+
+            def record_write_event(self):
+                recorded.append("recorded")
+
+            def alloc_aux_to_lengths(self, **_kwargs):
+                return None
+
+        pool = _PlainPool()
+        batch = SimpleNamespace(
+            maybe_evict_swa=lambda: None,
+            seq_lens=torch.tensor([2, 3], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([2, 3], dtype=torch.int64),
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
+            req_to_token_pool=pool,
+            reqs=[],
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            tree_cache=SimpleNamespace(
+                page_size=64,
+                token_to_kv_pool_allocator=SimpleNamespace(
+                    page_size=64,
+                    supports_fused_decode_write=True,
+                ),
+            ),
+        )
+        with (
+            mock.patch.object(
+                alloc_mod,
+                "alloc_paged_token_slots_decode",
+                return_value=torch.tensor([10, 11], dtype=torch.int64),
+            ),
+            mock.patch.object(alloc_mod, "_is_npu", False),
+        ):
+            out = alloc_mod.alloc_for_decode_default(batch, token_per_req=1)
+
+        self.assertEqual(out.tolist(), [10, 11])
+        self.assertEqual(recorded, ["recorded"])
 
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back

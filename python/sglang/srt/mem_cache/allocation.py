@@ -825,6 +825,10 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         batch.req_to_token_pool.write(
             (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
         )
+    else:
+        record_write_event = getattr(batch.req_to_token_pool, "record_write_event", None)
+        if record_write_event is not None:
+            record_write_event()
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
     if _is_npu:

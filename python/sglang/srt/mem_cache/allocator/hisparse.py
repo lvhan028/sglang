@@ -23,6 +23,10 @@ if TYPE_CHECKING:
 
 
 class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
+    # free() immediately zeroes full_to_hisparse_device_index_mapping on device,
+    # so callers must not free slots ahead of an async stream-fenced D2H copy.
+    frees_act_at_once = True
+
     def __init__(
         self,
         size: int,
@@ -316,6 +320,10 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
 
 class DeepSeekV4HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
+    # free() immediately zeroes full_to_hisparse_device_index_mapping on device,
+    # so callers must not free slots ahead of an async stream-fenced D2H copy.
+    frees_act_at_once = True
+
     @property
     def has_window_pool(self) -> bool:
         # Wraps an SWA allocator and exposes its full interface.

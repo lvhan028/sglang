@@ -255,6 +255,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
 
     # Every sub-pool takes its rows from one shared arena.
     pools_share_memory = True
+    # free() unbinds virtual_to_physical immediately on device (free_unbind_inplace),
+    # so callers must not free slots ahead of an async stream-fenced D2H copy.
+    frees_act_at_once = True
 
     hands_out_virtual_ids = True
     # State slots acquire allocates for a fresh request (its working slot and

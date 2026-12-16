@@ -564,12 +564,54 @@ def _prims_ts_prefill_max_rows(max_context_len: int) -> int:
     return max(max_context_len, get_schedule().max_prefill_tokens or 0)
 
 
-def _prims_ts_decode_max_rows(max_running_requests: int) -> int:
+def _prims_ts_decode_max_rows(max_running_requests: Optional[int]) -> int:
     """Query rows of the largest decode or target-verify batch: one per draft token."""
     cg_config = get_exec().graph.cuda_graph_config
     graph_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
-    requests = max(max_running_requests, graph_max_bs, 1)
+    requests = max(max_running_requests or 0, graph_max_bs, 1)
     return requests * (max_speculative_num_draft_tokens() or 1)
+
+
+def _prims_ts_prepare_specs(
+    *,
+    dsa_prefill_impl: str,
+    dsa_decode_impl: str,
+    local_num_q_heads: int,
+    num_q_heads: int,
+    max_context_len: int,
+    max_running_requests: Optional[int],
+    disaggregation_mode: str,
+    enable_pd_role_switch: bool = False,
+) -> dict[int, int]:
+    """Compute ``{heads: max_rows}`` Prims-TS plans to pre-warm at startup.
+
+    On a fixed PD decode instance (not role-switchable), skip pre-warming the
+    large prefill-head plan table, avoiding >1,000 unneeded ``plan()`` calls
+    when ``local_num_q_heads != num_q_heads`` (e.g. TP8 x DCP8). When runtime
+    PD role switch is enabled, keep pre-warming both so a decode -> prefill
+    flip does not compile on its first prefill.
+    """
+    prepare_max_rows: dict[int, int] = {}
+    entries = [
+        (
+            dsa_decode_impl,
+            num_q_heads,
+            _prims_ts_decode_max_rows(max_running_requests),
+        )
+    ]
+    if disaggregation_mode != "decode" or enable_pd_role_switch:
+        entries.insert(
+            0,
+            (
+                dsa_prefill_impl,
+                local_num_q_heads,
+                _prims_ts_prefill_max_rows(max_context_len),
+            ),
+        )
+    for impl, heads, max_rows in entries:
+        if impl == "prims_ts":
+            prepare_max_rows[heads] = max(max_rows, prepare_max_rows.get(heads, 0))
+    return prepare_max_rows
 
 
 def _validate_prims_ts_dcp(*, dcp_size: int, shards_index_k: bool) -> None:
@@ -948,23 +990,19 @@ class DeepseekSparseAttnBackend(
             # Compile before serving, not on first use. Prefill attends with
             # this rank's heads; decode, target verify and draft extend with
             # the DCP-gathered heads.
-            prepare_max_rows: dict[int, int] = {}
-            for impl, heads, max_rows in (
-                (
-                    self.dsa_prefill_impl,
-                    self.local_num_q_heads,
-                    _prims_ts_prefill_max_rows(self.max_context_len),
-                ),
-                (
-                    self.dsa_decode_impl,
-                    self.num_q_heads,
-                    _prims_ts_decode_max_rows(model_runner.max_running_requests),
-                ),
-            ):
-                if impl == "prims_ts":
-                    prepare_max_rows[heads] = max(
-                        max_rows, prepare_max_rows.get(heads, 0)
-                    )
+            from sglang.srt.runtime_context import get_disagg
+
+            disagg = get_disagg()
+            prepare_max_rows = _prims_ts_prepare_specs(
+                dsa_prefill_impl=self.dsa_prefill_impl,
+                dsa_decode_impl=self.dsa_decode_impl,
+                local_num_q_heads=self.local_num_q_heads,
+                num_q_heads=self.num_q_heads,
+                max_context_len=self.max_context_len,
+                max_running_requests=model_runner.max_running_requests,
+                disaggregation_mode=disagg.disaggregation_mode,
+                enable_pd_role_switch=disagg.enable_pd_role_switch,
+            )
             for heads, max_rows in prepare_max_rows.items():
                 self._prims_ts.prepare(
                     heads=heads,

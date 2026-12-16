@@ -577,6 +577,78 @@ class TestDSADcpShardedTrtllmPrimsTs(CustomTestCase):
         self.assertIsInstance(out, torch.Tensor)
         self.assertEqual(captured["lengths"].tolist(), [8, 8])
 
+    def test_prims_ts_prepare_specs_skips_prefill_on_fixed_decode_and_keeps_on_role_switch(
+        self,
+    ):
+        from sglang.srt.layers.attention.dsa_backend import (
+            _prims_ts_decode_max_rows,
+            _prims_ts_prepare_specs,
+        )
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend._prims_ts_prefill_max_rows",
+                return_value=16384,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend._prims_ts_decode_max_rows",
+                return_value=768,
+            ),
+        ):
+            # Fixed 1D decode (TP8 x DCP8): skip local_num_q_heads=16 prefill table.
+            decode_specs = _prims_ts_prepare_specs(
+                dsa_prefill_impl="prims_ts",
+                dsa_decode_impl="prims_ts",
+                local_num_q_heads=16,
+                num_q_heads=128,
+                max_context_len=1048576,
+                max_running_requests=128,
+                disaggregation_mode="decode",
+                enable_pd_role_switch=False,
+            )
+            self.assertEqual(decode_specs, {128: 768})
+
+            # Role-switchable decode keeps both so decode -> prefill has no JIT stall.
+            switch_specs = _prims_ts_prepare_specs(
+                dsa_prefill_impl="prims_ts",
+                dsa_decode_impl="prims_ts",
+                local_num_q_heads=16,
+                num_q_heads=128,
+                max_context_len=1048576,
+                max_running_requests=128,
+                disaggregation_mode="decode",
+                enable_pd_role_switch=True,
+            )
+            self.assertEqual(switch_specs, {16: 16384, 128: 768})
+
+            # Prefill compiles both (deduped when local_num_q_heads == num_q_heads).
+            prefill_specs = _prims_ts_prepare_specs(
+                dsa_prefill_impl="prims_ts",
+                dsa_decode_impl="prims_ts",
+                local_num_q_heads=32,
+                num_q_heads=32,
+                max_context_len=1048576,
+                max_running_requests=128,
+                disaggregation_mode="prefill",
+                enable_pd_role_switch=False,
+            )
+            self.assertEqual(prefill_specs, {32: 16384})
+
+        # _prims_ts_decode_max_rows tolerates max_running_requests=None.
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.get_exec",
+                return_value=SimpleNamespace(
+                    graph=SimpleNamespace(cuda_graph_config=None)
+                ),
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.max_speculative_num_draft_tokens",
+                return_value=6,
+            ),
+        ):
+            self.assertEqual(_prims_ts_decode_max_rows(None), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

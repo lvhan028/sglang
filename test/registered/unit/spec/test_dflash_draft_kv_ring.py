@@ -495,5 +495,166 @@ class TestPagedDraftKVRingPDTransfer(CustomTestCase):
                 self.assertTrue(torch.equal(dst_pool[read], keys))
 
 
+class TestDFlashSkipNonFinalChunkDraftKV(CustomTestCase):
+    def _make_worker(self, *, hosts_draft: bool, ring_span: int = 1031):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker._hosts_draft = hosts_draft
+        worker._draft_kv_ring_span = ring_span
+        worker.draft_kv_ring = (
+            SimpleNamespace(span=ring_span, record_floors=MagicMock())
+            if hosts_draft
+            else None
+        )
+        worker.device = "cpu"
+        worker._target_worker = SimpleNamespace(forward_batch_generation=MagicMock())
+        worker.model_runner = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_generation=torch.zeros(4, dtype=torch.int64))
+        )
+        worker._tp_sync = SimpleNamespace(sync=MagicMock())
+        worker._validate_phase1_sampling_support = MagicMock()
+        worker._join_aux = MagicMock()
+        worker._note_non_decode_step = MagicMock()
+        worker._wait_for_fused_hicache_load = MagicMock()
+        worker._append_target_hidden_to_draft_kv_by_loc = MagicMock()
+        worker._make_next_draft_input_prefill = MagicMock(return_value="draft_in")
+        return worker
+
+    def _make_batch(
+        self,
+        *,
+        origin_lens,
+        prefix_lens,
+        extend_lens,
+        contains_last_prefill_chunk=False,
+        return_hidden_states=False,
+        forward_mode=None,
+    ):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        reqs = [
+            SimpleNamespace(
+                origin_input_ids=list(range(n)),
+                return_hidden_states=return_hidden_states,
+            )
+            for n in origin_lens
+        ]
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND if forward_mode is None else forward_mode,
+            # Production dp_attn sets is_extend_in_batch=True on every extend batch.
+            is_extend_in_batch=True,
+            contains_last_prefill_chunk=contains_last_prefill_chunk,
+            reqs=reqs,
+            prefix_lens=list(prefix_lens),
+            extend_lens=list(extend_lens),
+            seq_lens=torch.tensor([p + e for p, e in zip(prefix_lens, extend_lens)]),
+            out_cache_loc=torch.zeros(sum(extend_lens), dtype=torch.int64),
+            req_pool_indices=torch.arange(len(reqs), dtype=torch.int64),
+        )
+
+    def test_skip_predicate_boundaries_and_kill_switch(self):
+        from sglang.srt.environ import envs
+
+        span = 1031
+        w0 = self._make_worker(hosts_draft=False, ring_span=span)
+        w1 = self._make_worker(hosts_draft=True, ring_span=span)
+
+        # Exact boundary: remaining == ring_span -> BOTH PP0 and PP1 skip.
+        b_exact = self._make_batch(
+            origin_lens=[24576 + span], prefix_lens=[0], extend_lens=[24576]
+        )
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(True):
+            self.assertTrue(w0._can_skip_draft_kv_materialization(b_exact))
+            self.assertTrue(w1._can_skip_draft_kv_materialization(b_exact))
+
+        # One token inside the window (remaining == ring_span - 1) -> must NOT skip.
+        b_inside = self._make_batch(
+            origin_lens=[24576 + span - 1], prefix_lens=[0], extend_lens=[24576]
+        )
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(True):
+            self.assertFalse(w0._can_skip_draft_kv_materialization(b_inside))
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_inside))
+
+        # Mixed batch (one long, one within window) -> must NOT skip.
+        b_mixed = self._make_batch(
+            origin_lens=[128000, 25000], prefix_lens=[0, 0], extend_lens=[24576, 24576]
+        )
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(True):
+            self.assertFalse(w0._can_skip_draft_kv_materialization(b_mixed))
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_mixed))
+
+        # Final chunk or explicit return_hidden_states or kill-switch -> must NOT skip.
+        b_last = self._make_batch(
+            origin_lens=[128000],
+            prefix_lens=[0],
+            extend_lens=[24576],
+            contains_last_prefill_chunk=True,
+        )
+        b_ret_h = self._make_batch(
+            origin_lens=[128000],
+            prefix_lens=[0],
+            extend_lens=[24576],
+            return_hidden_states=True,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        b_mixed_mode = self._make_batch(
+            origin_lens=[128000],
+            prefix_lens=[0],
+            extend_lens=[24576],
+            forward_mode=ForwardMode.MIXED,
+        )
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(True):
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_last))
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_ret_h))
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_mixed_mode))
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(False):
+            self.assertFalse(w0._can_skip_draft_kv_materialization(b_exact))
+            self.assertFalse(w1._can_skip_draft_kv_materialization(b_exact))
+
+    def test_pp0_and_pp1_skip_capture_and_append_while_recording_floors(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+        w0 = self._make_worker(hosts_draft=False, ring_span=1031)
+        w1 = self._make_worker(hosts_draft=True, ring_span=1031)
+        batch = self._make_batch(
+            origin_lens=[128000], prefix_lens=[0], extend_lens=[24576]
+        )
+        out0 = SimpleNamespace(new_seq_lens=None)
+        w0.target_worker.forward_batch_generation.return_value = out0
+        out1 = SimpleNamespace(
+            logits_output=SimpleNamespace(hidden_states=None),
+            next_token_ids=torch.tensor([42]),
+            iteration_ids=None,
+            new_seq_lens=None,
+            next_draft_input=None,
+        )
+        w1.target_worker.forward_batch_generation.return_value = out1
+
+        with envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.override(True):
+            w0.forward_batch_generation(batch)
+            res1 = w1.forward_batch_generation(batch)
+
+        self.assertEqual(
+            w0.target_worker.forward_batch_generation.call_args.kwargs[
+                "capture_hidden_mode"
+            ],
+            CaptureHiddenMode.NULL,
+        )
+        self.assertEqual(
+            w1.target_worker.forward_batch_generation.call_args.kwargs[
+                "capture_hidden_mode"
+            ],
+            CaptureHiddenMode.NULL,
+        )
+        w1.draft_kv_ring.record_floors.assert_called_once()
+        w1._append_target_hidden_to_draft_kv_by_loc.assert_not_called()
+        self.assertEqual(res1.next_draft_input, "draft_in")
+
+
 if __name__ == "__main__":
     unittest.main()

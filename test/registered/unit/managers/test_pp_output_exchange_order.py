@@ -156,5 +156,79 @@ class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
                     )
 
 
+class TestPPAsyncDepthSafetyFencesAndCounters(CustomTestCase):
+    def test_output_recv_event_fences_next_forward_for_megamoe(self):
+        """When _pp_comm_needs_forward_fence=True (MegaMoE), output_recv_event
+        returned on pp_comm_stream must be waited by forward_stream before the
+        next microbatch forward launches."""
+        from contextlib import nullcontext
+
+        waited_events = []
+        fake_forward_stream = SimpleNamespace(
+            wait_stream=lambda _s: None,
+            wait_event=lambda ev: waited_events.append(ev),
+        )
+        fake_copy_stream = SimpleNamespace(
+            wait_stream=lambda _s: None,
+            wait_event=lambda _ev: None,
+        )
+        recv_ev = object()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[object()],
+            contains_last_prefill_chunk=True,
+            return_logprob=False,
+        )
+        sched = SimpleNamespace(
+            _pp_comm_needs_forward_fence=True,
+            _pp_spec_relay=False,
+            pp_group=SimpleNamespace(is_first_rank=True),
+            pp_comm_stream_ctx=nullcontext(),
+            copy_stream_ctx=nullcontext(),
+            schedule_stream=object(),
+            forward_stream=fake_forward_stream,
+            copy_stream=fake_copy_stream,
+            launch_event=None,
+            pp_send_done_event=None,
+            pp_proxy_recv_event=None,
+            pp_output_recv_event=None,
+            _pp_send_output_to_next_stage=lambda *a, **kw: [],
+            _pp_recv_dict_from_prev_stage=lambda: ({"logits": None}, recv_ev),
+            _pp_prep_batch_result=lambda *a, **kw: SimpleNamespace(logits_output=None),
+            _pp_result_done_event=lambda *a, **kw: object(),
+        )
+        with mock.patch.object(
+            pp_mod,
+            "get_parallel",
+            return_value=SimpleNamespace(pp_rank=0, pp_async_batch_depth=1),
+        ):
+            pp_mod.SchedulerPPMixin._pp_send_recv_and_preprocess_output_tensors(
+                sched, 0, 0, [batch], [None], [], None
+            )
+        self.assertIs(sched.pp_output_recv_event, recv_ev)
+        pp_mod.SchedulerPPMixin._pp_wait_forward_dependencies(sched)
+        self.assertEqual(waited_events, [recv_ev])
+        self.assertIsNone(sched.pp_output_recv_event)
+
+    def test_layer_done_counter_sizes_for_pp_async_batch_depth(self):
+        """LayerDoneCounter allocates at least pp_size + pp_async_batch_depth + 1
+        slots so HiCache loads cannot wrap onto an in-flight microbatch."""
+        from sglang.srt.managers import cache_controller
+
+        with mock.patch.object(
+            cache_controller,
+            "get_parallel",
+            return_value=SimpleNamespace(pp_size=1, pp_async_batch_depth=0),
+        ):
+            self.assertEqual(cache_controller.LayerDoneCounter(2).num_counters, 3)
+
+        with mock.patch.object(
+            cache_controller,
+            "get_parallel",
+            return_value=SimpleNamespace(pp_size=2, pp_async_batch_depth=1),
+        ):
+            self.assertEqual(cache_controller.LayerDoneCounter(2).num_counters, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

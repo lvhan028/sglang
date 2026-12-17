@@ -297,5 +297,75 @@ def test_early_send_wait_event_comes_from_the_scheduler_device_module():
     scheduler.send_kv_chunk.assert_called_once()
 
 
+def test_pp_async_disagg_prefill_fences_early_and_chunk_sends_on_forward_stream():
+    """Under PP > 1 with enable_overlap=False, both maybe_send_cached_prefix_chunk
+    and process_prefill_chunk must record a forward_stream completion event onto
+    _early_send_wait_event before send_kv_chunk so RDMA packing waits for writes."""
+    recorded = []
+
+    class _Event:
+        def record(self, stream):
+            recorded.append(stream)
+
+    scheduler = _EarlySendScheduler(SimpleNamespace(Event=_Event))
+    scheduler.enable_overlap = False
+    scheduler.chunked_reqs = []
+    scheduler.checkpoint_disagg_prefill = Mock()
+    scheduler.check_bootstrap = Mock(return_value=True)
+
+    # 1) maybe_send_cached_prefix_chunk under PP2 (enable_overlap=False)
+    req_early = SimpleNamespace(
+        pending_bootstrap=False,
+        prefix_len=8,
+        host_hit_length=0,
+        early_send_prefix_end=None,
+        start_send_idx=0,
+        disagg_kv_sender=SimpleNamespace(_early_send_wait_event=None),
+    )
+    with (
+        envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+        patch(
+            "sglang.srt.disaggregation.prefill.get_parallel",
+            return_value=SimpleNamespace(pp_size=2),
+        ),
+    ):
+        scheduler.maybe_send_cached_prefix_chunk(req_early)
+    assert isinstance(req_early.disagg_kv_sender._early_send_wait_event, _Event)
+    assert recorded == [scheduler.forward_stream]
+
+    # 2) process_prefill_chunk under PP2 (enable_overlap=False)
+    class _ChunkReq:
+        def __init__(self):
+            self.prefix_len = 0
+            self.extend_end = 16
+            self.disagg_kv_sender = SimpleNamespace(_early_send_wait_event=None)
+
+    recorded.clear()
+    scheduler.send_kv_chunk.reset_mock()
+    req_chunk = _ChunkReq()
+    scheduler.chunked_reqs = [req_chunk]
+    running_batch = SimpleNamespace(batch_is_full=True)
+    with patch(
+        "sglang.srt.disaggregation.prefill.get_parallel",
+        return_value=SimpleNamespace(pp_size=2),
+    ):
+        scheduler.process_prefill_chunk(last_batch=None, running_batch=running_batch)
+    assert isinstance(req_chunk.disagg_kv_sender._early_send_wait_event, _Event)
+    assert recorded == [scheduler.forward_stream]
+    scheduler.send_kv_chunk.assert_called_once_with(req_chunk)
+
+    # 3) Single-stage (pp_size=1, enable_overlap=False) does not add an extra event.
+    recorded.clear()
+    req_pp1 = _ChunkReq()
+    scheduler.chunked_reqs = [req_pp1]
+    with patch(
+        "sglang.srt.disaggregation.prefill.get_parallel",
+        return_value=SimpleNamespace(pp_size=1),
+    ):
+        scheduler.process_prefill_chunk(last_batch=None, running_batch=running_batch)
+    assert req_pp1.disagg_kv_sender._early_send_wait_event is None
+    assert recorded == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

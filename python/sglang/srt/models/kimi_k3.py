@@ -3682,7 +3682,15 @@ class KimiK3LinearModel(nn.Module):
             )
             self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
 
-        packs_aux = self.packs_aux_hidden_states
+        skip_aux_capture = (
+            self.dspark_layers_to_capture is not None
+            and not forward_batch.capture_hidden_mode.need_capture()
+            and not (
+                torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            )
+        )
+        packs_aux = False if skip_aux_capture else self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker.for_batch(
                 forward_batch, len(self.dspark_layers_to_capture)
@@ -3690,14 +3698,15 @@ class KimiK3LinearModel(nn.Module):
             if packs_aux
             else AuxHiddenStateList()
         )
-        captures = self.dspark_layers_to_capture or ()
+        captures = () if skip_aux_capture else (self.dspark_layers_to_capture or ())
         # On the standard residual path the stream a layer hands on is what the
         # next layer's attention input reads, captured there on every row (the
         # final norm's, after the last layer). The bank's is the mixture the
         # next read would form, captured after the layer.
         captures_at_input = self.attn_bank is None
         if (
-            self.dspark_layers_to_capture is not None
+            not skip_aux_capture
+            and self.dspark_layers_to_capture is not None
             and not self.pp_group.is_first_rank
         ):
             if "dspark_hidden_states" in pp_proxy_tensors.tensors:
@@ -3769,6 +3778,8 @@ class KimiK3LinearModel(nn.Module):
         if self.attn_bank is not None:
             self.attn_bank.close()
 
+        if skip_aux_capture:
+            return hidden_states, None
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()
         if self.dspark_layers_to_capture is not None:

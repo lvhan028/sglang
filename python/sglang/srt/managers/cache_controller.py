@@ -98,10 +98,21 @@ class LayerLoadingEvent:
 
 
 class LayerDoneCounter:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, num_counters: Optional[int] = None):
         self.num_layers = num_layers
-        # extra producer and consumer counters for overlap mode
-        self.num_counters = 3
+        if num_counters is None:
+            parallel = get_parallel()
+            try:
+                pp_size = parallel.pp_size
+                pp_async_batch_depth = parallel.pp_async_batch_depth
+            except ValueError:
+                pp_size = 1
+                pp_async_batch_depth = 0
+            # Keep >= 3 slots for single-stage overlap, plus one spare slot
+            # beyond the PP microbatch ring (pp_size + pp_async_batch_depth) so
+            # update_producer never wraps onto an in-flight load's finish_event.
+            num_counters = max(3, pp_size + pp_async_batch_depth + 1)
+        self.num_counters = num_counters
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1

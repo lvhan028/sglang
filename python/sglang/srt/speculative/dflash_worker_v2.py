@@ -617,6 +617,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self._draft_kv_ring_span: Optional[int] = None
+        if get_spec().speculative_dflash_draft_kv_ring:
+            draft_mc = target_worker.model_runner.spec_aux_config.draft_model_config
+            draft_hf_config = getattr(draft_mc, "hf_config", None)
+            if draft_hf_config is not None:
+                self._draft_kv_ring_span = (
+                    draft_kv_ring_rows_per_req_from_config(draft_hf_config)
+                    * get_parallel().attn_dcp_size
+                )
 
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
@@ -1144,6 +1153,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             ),
         )
         self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
+        self._draft_kv_ring_span = self.draft_kv_ring.span
         if parallel.tp_rank == 0:
             logger.info(
                 "DFLASH draft KV ring: %d rows per request per rank (%d positions), "
@@ -3787,6 +3797,37 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _can_skip_draft_kv_materialization(self, batch: ScheduleBatch) -> bool:
+        """Whether every token in this extend chunk lies strictly before the
+        DFLASH draft KV ring's final sliding window and would be overwritten by
+        later chunks before decode or PD KV transfer."""
+        ring_span = getattr(self, "_draft_kv_ring_span", None)
+        if (
+            ring_span is None
+            or not envs.SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV.get()
+            or (self._hosts_draft and self.draft_kv_ring is None)
+            or batch.forward_mode != ForwardMode.EXTEND
+            or getattr(batch, "contains_last_prefill_chunk", True)
+            or not batch.reqs
+            or batch.prefix_lens is None
+            or batch.extend_lens is None
+            or len(batch.reqs) != len(batch.prefix_lens)
+            or len(batch.reqs) != len(batch.extend_lens)
+        ):
+            return False
+        for req, prefix_len, extend_len in zip(
+            batch.reqs, batch.prefix_lens, batch.extend_lens
+        ):
+            if getattr(req, "return_hidden_states", False):
+                return False
+            origin_ids = getattr(req, "origin_input_ids", None)
+            if origin_ids is None:
+                return False
+            remaining = len(origin_ids) - (int(prefix_len) + int(extend_len))
+            if remaining < ring_span:
+                return False
+        return True
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -3795,10 +3836,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
+            capture_mode = (
+                CaptureHiddenMode.NULL
+                if self._can_skip_draft_kv_materialization(batch)
+                else CaptureHiddenMode.FULL
+            )
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=capture_mode,
             )
             batch_output.new_seq_lens = batch.seq_lens
             if on_publish is not None:
@@ -3817,11 +3863,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
             self._wait_for_fused_hicache_load(batch)
-            # Target prefill: capture DFlash aux hidden states for prompt tokens.
+            skip_draft_kv = self._can_skip_draft_kv_materialization(batch)
+            # Target prefill: capture DFlash aux hidden states only when at least
+            # one request's tokens fall inside the final draft KV ring window.
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=(
+                    CaptureHiddenMode.NULL if skip_draft_kv else CaptureHiddenMode.FULL
+                ),
                 return_iteration_ids=True,
             )
             iteration_ids, batch_output.iteration_ids = batch_output.iteration_ids, None
@@ -3842,6 +3892,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             if batch.forward_mode.is_idle():
                 batch_output.next_draft_input = DFlashDraftInputV2.create_idle_input(
                     device=self.device
+                )
+                return batch_output
+
+            if skip_draft_kv:
+                if self.draft_kv_ring is not None:
+                    self.draft_kv_ring.record_floors(
+                        batch.reqs,
+                        batch.prefix_lens,
+                        self.model_runner.req_to_token_pool.req_generation,
+                    )
+                logits_output.hidden_states = None
+                batch_output.next_draft_input = self._make_next_draft_input_prefill(
+                    bonus_tokens=next_token_ids,
+                    seq_lens=new_seq_lens,
                 )
                 return batch_output
 

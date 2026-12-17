@@ -692,6 +692,7 @@ class SchedulerPPMixin:
         self.launch_event = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
+        self.pp_output_recv_event = None
         # Cooperative MegaMoE kernels occupy nearly all SMs (e.g., 146/148 on
         # B300). Launching PP NCCL collectives (up to 32 CTAs) concurrently on
         # another stream can starve MegaMoE CTAs and trigger grid_sync/NVLink
@@ -897,6 +898,9 @@ class SchedulerPPMixin:
         if self.pp_proxy_recv_event is not None:
             self.forward_stream.wait_event(self.pp_proxy_recv_event)
             self.pp_proxy_recv_event = None
+        if getattr(self, "pp_output_recv_event", None) is not None:
+            self.forward_stream.wait_event(self.pp_output_recv_event)
+            self.pp_output_recv_event = None
 
     def _pp_commit_send_output_work_and_preprocess_output_tensors(
         self: Scheduler,
@@ -1812,6 +1816,13 @@ class SchedulerPPMixin:
                             self.launch_event
                         )
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
+                if (
+                    output_recv_event is not None
+                    and getattr(self, "_pp_comm_needs_forward_fence", False)
+                ):
+                    # Keep cooperative MegaMoE kernels on forward_stream from
+                    # overlapping with a still-running PP output recv on pp_comm_stream.
+                    self.pp_output_recv_event = output_recv_event
                 next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)

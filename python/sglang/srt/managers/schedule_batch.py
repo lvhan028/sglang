@@ -3580,6 +3580,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             dp_prefill_cuda_graph_max_prefix_len=self.dp_prefill_cuda_graph_max_prefix_len,
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
+            contains_last_prefill_chunk=self.contains_last_prefill_chunk,
             seq_lens_cpu=self.seq_lens_cpu,
             enable_overlap=self.enable_overlap,
             mamba_track_indices=self.mamba_track_indices,

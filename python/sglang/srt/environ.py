@@ -1932,6 +1932,9 @@ class Envs:
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Skip DFLASH aux hidden capture and draft KV ring writes on non-final chunked
+    # prefill chunks whose tokens fall entirely before the ring's sliding window.
+    SGLANG_OPT_DFLASH_SKIP_NON_FINAL_CHUNK_DRAFT_KV = EnvBool(True)
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

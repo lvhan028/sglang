@@ -14,6 +14,7 @@ def _copy_mla_rows_into_pack_kernel(
     PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     ELEM_BYTES: tl.constexpr,
+    SCALE_PACK_OFFSET: tl.constexpr = False,
 ):
     layer_id = tl.program_id(0)
     block_id = tl.program_id(1)
@@ -25,7 +26,11 @@ def _copy_mla_rows_into_pack_kernel(
         return
 
     src = tl.load(src_metadata + metadata_offset).to(pack.dtype)
-    pack_elem_offset = tl.load(src_metadata + metadata_offset + 2) // ELEM_BYTES
+    raw_pack_offset = tl.load(src_metadata + metadata_offset + 2)
+    if SCALE_PACK_OFFSET:
+        pack_elem_offset = (raw_pack_offset * num_rows) // ELEM_BYTES
+    else:
+        pack_elem_offset = raw_pack_offset // ELEM_BYTES
     src_row_elem_stride = tl.load(src_metadata + metadata_offset + 3) // ELEM_BYTES
 
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -105,6 +110,10 @@ def copy_mla_rows_into_pack(
     src_page_bytes: Optional[Sequence[int]] = None,
     src_in_page_offsets: Optional[Sequence[int]] = None,
     src_metadata: Optional[torch.Tensor] = None,
+    scale_pack_offset: bool = False,
+    max_item_len: Optional[int] = None,
+    has_paged: Optional[bool] = None,
+    use_i32: Optional[bool] = None,
 ) -> None:
     if not kv_data_ptrs:
         return
@@ -115,37 +124,42 @@ def copy_mla_rows_into_pack(
     if src_metadata is None:
         metadata = build_mla_pack_metadata(
             kv_data_ptrs,
-            n,
+            1 if scale_pack_offset else n,
             token_item_lens,
             src_token_item_lens,
             src_page_bytes=src_page_bytes,
             src_in_page_offsets=src_in_page_offsets,
         )
         src_metadata = torch.tensor(metadata, dtype=torch.int64, device=pack.device)
-    max_item_len = max(int(item_len) for item_len in token_item_lens)
-    has_paged = page_size > 0 and src_page_bytes is not None and any(
-        int(pb) > 0 for pb in src_page_bytes
-    )
-    use_i32 = (
-        pack.dtype == torch.uint8
-        and pack.is_contiguous()
-        and (pack.data_ptr() & 3) == 0
-        and (pack.numel() & 3) == 0
-        and all((int(p) & 3) == 0 for p in kv_data_ptrs)
-        and all((int(item_len) & 3) == 0 for item_len in token_item_lens)
-        and (
-            src_token_item_lens is None
-            or all((int(item_len) & 3) == 0 for item_len in src_token_item_lens)
+    if max_item_len is None:
+        max_item_len = max(int(item_len) for item_len in token_item_lens)
+    if has_paged is None:
+        has_paged = (
+            page_size > 0
+            and src_page_bytes is not None
+            and any(int(pb) > 0 for pb in src_page_bytes)
         )
-        and (
-            src_page_bytes is None
-            or all((int(pb) & 3) == 0 for pb in src_page_bytes)
+    if use_i32 is None:
+        use_i32 = (
+            pack.dtype == torch.uint8
+            and pack.is_contiguous()
+            and (pack.data_ptr() & 3) == 0
+            and (pack.numel() & 3) == 0
+            and all((int(p) & 3) == 0 for p in kv_data_ptrs)
+            and all((int(item_len) & 3) == 0 for item_len in token_item_lens)
+            and (
+                src_token_item_lens is None
+                or all((int(item_len) & 3) == 0 for item_len in src_token_item_lens)
+            )
+            and (
+                src_page_bytes is None
+                or all((int(pb) & 3) == 0 for pb in src_page_bytes)
+            )
+            and (
+                src_in_page_offsets is None
+                or all((int(off) & 3) == 0 for off in src_in_page_offsets)
+            )
         )
-        and (
-            src_in_page_offsets is None
-            or all((int(off) & 3) == 0 for off in src_in_page_offsets)
-        )
-    )
     if use_i32:
         pack_view = pack.view(torch.int32)
         elem_bytes = 4
@@ -162,4 +176,5 @@ def copy_mla_rows_into_pack(
         PAGE_SIZE=page_size if has_paged else 0,
         BLOCK_SIZE=1024,
         ELEM_BYTES=elem_bytes,
+        SCALE_PACK_OFFSET=scale_pack_offset,
     )

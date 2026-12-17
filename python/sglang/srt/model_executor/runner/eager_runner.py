@@ -370,11 +370,15 @@ class EagerRunner(BaseRunner):
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
 
+        pre_sharded_embeds = bool(
+            model_kwargs.pop("_cp_input_embeds_pre_sharded", False)
+        )
         with cp_shard_model_inputs(
             input_embeds,
             positions,
             forward_batch,
             input_ids,
+            pre_sharded_hidden_states=pre_sharded_embeds,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
             body = model.model

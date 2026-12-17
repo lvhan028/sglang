@@ -516,7 +516,11 @@ def reduce_scatter_attn_res(
 
 
 def _all_gather_with_state(
-    state: _State, tensor: torch.Tensor, *, interleaved: bool = False
+    state: _State,
+    tensor: torch.Tensor,
+    *,
+    interleaved: bool = False,
+    copy_output: bool = False,
 ) -> Optional[torch.Tensor]:
     global_tokens = tensor.shape[0] * state.group.world_size
     if (
@@ -556,7 +560,7 @@ def _all_gather_with_state(
         output = _symm_buffer(
             state, _ALL_GATHER, global_tokens, tensor.shape[1], tensor.dtype
         )
-        return sp_collective.all_gather_direct(
+        gathered = sp_collective.all_gather_direct(
             state.group.world_size,
             tensor,
             output,
@@ -564,6 +568,7 @@ def _all_gather_with_state(
             tuning=dispatch.tuning,
             interleaved=interleaved,
         )
+        return gathered.clone() if copy_output else gathered
     raise AssertionError(f"unknown K3 all-gather strategy: {dispatch.strategy}")
 
 
@@ -576,13 +581,55 @@ def all_gather(tensor: torch.Tensor) -> Optional[torch.Tensor]:
 
 
 def cp_all_gather(
-    tensor: torch.Tensor, *, interleaved: bool = False
+    tensor: torch.Tensor,
+    *,
+    interleaved: bool = False,
+    copy_output: bool = False,
 ) -> Optional[torch.Tensor]:
-    """CP-TP interleave all-gather over K3's initialized CP collective."""
+    """CP-TP interleave all-gather over K3's initialized CP collective.
+
+    Pass ``copy_output=True`` when the caller keeps multiple gathered tensors
+    alive simultaneously (e.g. DFlash aux hidden states), so the direct
+    multicast path does not alias its persistent symmetric output buffer.
+    Packed multi-layer tensors whose width is a multiple of ``_HIDDEN_SIZE``
+    (e.g. 5-layer DFlash aux hidden states) are gathered slice-by-slice into a
+    fresh output buffer so they stay on NVLS instead of falling back to NCCL.
+    """
     state = _active_cp_state()
     if state is None:
         return None
-    return _all_gather_with_state(state, tensor, interleaved=interleaved)
+    if (
+        tensor.ndim == 2
+        and tensor.shape[1] > _HIDDEN_SIZE
+        and tensor.shape[1] % _HIDDEN_SIZE == 0
+    ):
+        num_slices = tensor.shape[1] // _HIDDEN_SIZE
+        first = _all_gather_with_state(
+            state,
+            tensor[:, :_HIDDEN_SIZE].contiguous(),
+            interleaved=interleaved,
+            copy_output=False,
+        )
+        if first is None:
+            return None
+        out = tensor.new_empty((first.shape[0], tensor.shape[1]))
+        out[:, :_HIDDEN_SIZE].copy_(first)
+        for i in range(1, num_slices):
+            start = i * _HIDDEN_SIZE
+            end = start + _HIDDEN_SIZE
+            gathered = _all_gather_with_state(
+                state,
+                tensor[:, start:end].contiguous(),
+                interleaved=interleaved,
+                copy_output=False,
+            )
+            if gathered is None:
+                return None
+            out[:, start:end].copy_(gathered)
+        return out
+    return _all_gather_with_state(
+        state, tensor, interleaved=interleaved, copy_output=copy_output
+    )
 
 
 def group_all_gather(

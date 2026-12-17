@@ -3817,6 +3817,92 @@ class KimiK3LinearModel(nn.Module):
         )
 
 
+def _embed_cp_sharded(
+    embed_tokens: nn.Module,
+    input_ids: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    """Compute interleave-CP sharded input embeddings directly via K3's NVLS
+    reduce-scatter instead of a full-batch VocabParallelEmbedding AllReduce.
+
+    For every token, at most one vocab-parallel rank owns a non-zero embedding
+    row (all other ranks emit exact zeros), so summing across ranks via an
+    interleaved reduce-scatter is bit-exact with AllReduce + interleave shard
+    while cutting collective volume in half and avoiding the full-batch output.
+    """
+    if (
+        not isinstance(embed_tokens, VocabParallelEmbedding)
+        or not is_interleave_extend(forward_batch)
+        or embed_tokens.tp_size <= 1
+        or embed_tokens.use_attn_tp_group
+    ):
+        return None
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if metadata is None or metadata.gather_index is not None:
+        return None
+    parallel = get_parallel()
+    if (
+        parallel.tp_size != parallel.attn_cp_size
+        or list(parallel.tp_group.ranks) != list(parallel.attn_cp_group.ranks)
+        or not k3_sp_collective.cp_enabled()
+    ):
+        return None
+
+    total_tokens = int(metadata.total_seq_lens)
+    actual = metadata.per_rank_actual_token
+    if total_tokens <= 0 or not actual:
+        return None
+    physical_rank_len = max(int(n) for n in actual)
+    if physical_rank_len <= 0:
+        return None
+    logical = metadata.per_rank_logical_token
+    if logical is None:
+        # Unpadded unequal shards are not uniform across ranks; only take the
+        # padded collective path when pad_logical_token_to_physical has aligned
+        # per_rank_actual_token (or all ranks already share physical_rank_len).
+        if any(int(n) != physical_rank_len for n in actual):
+            return None
+        local_logical = physical_rank_len
+    else:
+        if any(int(n) != physical_rank_len for n in actual):
+            return None
+        local_logical = int(logical[parallel.attn_cp_rank])
+    padded_total = parallel.attn_cp_size * physical_rank_len
+    embed_dtype = embed_tokens.output_dtype or embed_tokens.weight.dtype
+    if not k3_sp_collective.can_cp_reduce_scatter(
+        padded_total,
+        input_ids.device,
+        embed_dtype,
+        embed_tokens.embedding_dim,
+        allow_pull=True,
+    ):
+        return None
+
+    tokens = input_ids[:total_tokens]
+    if total_tokens < padded_total:
+        tokens = torch.nn.functional.pad(tokens, (0, padded_total - total_tokens))
+    partial = embed_tokens.embed_local_shard(tokens)
+    if k3_sp_collective.requires_symmetric_rs(
+        padded_total, partial.device, partial.element_size()
+    ):
+        symm_in = k3_sp_collective.get_o_proj_output_buffer(
+            padded_total, partial.dtype, partial.shape[1]
+        )
+        symm_in.copy_(partial)
+        rs_input = symm_in
+    else:
+        rs_input = partial
+
+    sharded = k3_sp_collective.cp_reduce_scatter(
+        rs_input, residual=None, interleaved=True
+    )
+    if sharded is None:
+        return None
+    if local_logical < physical_rank_len:
+        sharded[local_logical:].zero_()
+    return sharded
+
+
 class KimiK3LinearForCausalLM(nn.Module):
     """Text-only K3 causal LM."""
 
@@ -3955,9 +4041,20 @@ class KimiK3LinearForCausalLM(nn.Module):
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Prefill CP under CP-TP group sharing: embed every token on the first
         pipeline rank so the runner can shard the rows; a later pipeline rank
-        receives its CP shard through the PP proxy."""
+        receives its CP shard through the PP proxy.
+
+        When K3's NVLS SP collective is active on interleave CP, fuse embedding
+        reduction directly into an interleaved reduce-scatter onto each rank's
+        CP shard, replacing the full-batch VocabParallelEmbedding AllReduce.
+        """
         input_embeds = kwargs.pop("input_embeds", None)
         if input_embeds is None and self.pp_group.is_first_rank:
+            sharded = _embed_cp_sharded(
+                self.model.embed_tokens, forward_batch.input_ids, forward_batch
+            )
+            if sharded is not None:
+                kwargs["_cp_input_embeds_pre_sharded"] = True
+                return sharded, forward_batch.positions, kwargs
             input_embeds = self.model.embed_tokens(forward_batch.input_ids)
         return input_embeds, forward_batch.positions, kwargs
 
@@ -4787,6 +4884,19 @@ class KimiK3ForConditionalGeneration(nn.Module):
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Finish multimodal embedding injection before the runner shards tokens."""
         input_embeds = kwargs.pop("input_embeds", None)
+        if (
+            input_embeds is None
+            and not forward_batch.contains_mm_inputs()
+            and self.language_model.pp_group.is_first_rank
+        ):
+            sharded = _embed_cp_sharded(
+                self.language_model.model.embed_tokens,
+                forward_batch.input_ids,
+                forward_batch,
+            )
+            if sharded is not None:
+                kwargs["_cp_input_embeds_pre_sharded"] = True
+                return sharded, forward_batch.positions, kwargs
         if input_embeds is None or forward_batch.contains_mm_inputs():
             input_embeds = prepare_mm_inputs(
                 forward_batch.input_ids,

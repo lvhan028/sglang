@@ -118,9 +118,13 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
   const auto residual_base = params.residual + (params.residual_is_local ? 0 : params.rank * params.local_vecs * 16);
   const auto zero = empty_vec<vec_t>();
   for (uint32_t vid = tid; vid < params.local_vecs; vid += num_threads) {
-    vec_t vec[kWorldSize + kHasResidual];
+    // Reduce peer shards to BF16 first and then add the local residual in BF16,
+    // matching the NVLS pull path (multimem.ld_reduce + bf16 add) and unfused
+    // reduce-scatter + residual add bit-for-bit across both push and pull.
+    vec_t vec[kWorldSize];
+    vec_t res;
     if constexpr (kHasResidual) {
-      device::ptx::ld_global_16B(vec[kWorldSize], residual_base, vid);
+      device::ptx::ld_global_16B(res, residual_base, vid);
     }
     do {
       bool empty = false;
@@ -131,7 +135,14 @@ __global__ void reduce_scatter_res_kernel(const __grid_constant__ Params params)
       }
       if (!empty) break;
     } while (true);
-    const auto out = device::reduce_vec(vec);
+    auto out = device::reduce_vec(vec);
+    if constexpr (kHasResidual) {
+      using SumOp = device::ReductionTrait<device::ReductionOp::SUM, bf16x2_t>;
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        out[j] = SumOp::reduce(out[j], res[j]);
+      }
+    }
     device::ptx::st_global_16B(out, params.output, vid);
 #pragma unroll
     for (uint32_t rank = 0; rank < kWorldSize; ++rank) {

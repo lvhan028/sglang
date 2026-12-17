@@ -320,14 +320,24 @@ class InterleaveCPStrategy(ContextParallelStrategy):
     def gather_hidden_states(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        return self._gather_interleaved_tensor(x, forward_batch)
+        # Hidden-state gathers (e.g. post-body / DFlash aux capture) run on the
+        # main compute stream, so K3's NVLS SP collective is stream-safe here.
+        return self._gather_interleaved_tensor(
+            x, forward_batch, use_sp_collective=True
+        )
 
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        return self._gather_interleaved_tensor(x, forward_batch)
+        # KV/indexer gathers may execute concurrently on side streams (dsa_cp_kv
+        # and alt_stream); keep them on NCCL so they never race SP's semaphore.
+        return self._gather_interleaved_tensor(
+            x, forward_batch, use_sp_collective=False
+        )
 
-    def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
+    def _gather_interleaved_tensor(
+        self, x: Any, forward_batch, *, use_sp_collective: bool = False
+    ) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
@@ -362,6 +372,21 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
             padded_x[:local_logical_len] = x[:local_logical_len]
 
+        actual = metadata.per_rank_actual_token
+        equal_shards = (
+            metadata.gather_index is None
+            and total_tokens == self.cp_size * physical_rank_len
+            and all(int(n) == physical_rank_len for n in actual)
+        )
+        if use_sp_collective and equal_shards:
+            from sglang.srt.layers.communication import k3_sp_collective
+
+            gathered = k3_sp_collective.cp_all_gather(
+                padded_x.contiguous(), interleaved=True, copy_output=True
+            )
+            if gathered is not None:
+                return gathered
+
         with use_symmetric_memory(
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
         ):
@@ -373,10 +398,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
         # Equal per-rank lengths: one interleave copy restores the original
         # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
+        if equal_shards:
             if _use_interleave_rows(gathered):
                 from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 

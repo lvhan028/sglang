@@ -41,6 +41,74 @@ def _get_cuda_i64_scratch(
     return pair[0][:size], pair[1][:size]
 
 
+def _get_cached_static_pack_metadata(
+    pack_buffer: StagingBuffer,
+    kv_data_ptrs: Sequence[int],
+    token_item_lens: Sequence[int],
+    src_token_item_lens: Optional[Sequence[int]],
+    page_size: int,
+    src_page_bytes: Optional[Sequence[int]],
+    src_in_page_offsets: Optional[Sequence[int]],
+    device: torch.device,
+) -> Tuple[torch.Tensor, int, bool, bool]:
+    """Cache static per-layer pack metadata on GPU so high-frequency transfer
+    worker calls avoid rebuilding Python lists and H2D metadata copies while
+    holding the GIL."""
+    cache = getattr(pack_buffer, "_dcp_static_meta_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        setattr(pack_buffer, "_dcp_static_meta_cache", cache)
+    key = (
+        tuple(int(p) for p in kv_data_ptrs),
+        tuple(int(x) for x in token_item_lens),
+        (
+            tuple(int(x) for x in src_token_item_lens)
+            if src_token_item_lens is not None
+            else None
+        ),
+        int(page_size),
+        tuple(int(x) for x in src_page_bytes) if src_page_bytes is not None else None,
+        (
+            tuple(int(x) for x in src_in_page_offsets)
+            if src_in_page_offsets is not None
+            else None
+        ),
+        device,
+    )
+    entry = cache.get(key)
+    if entry is not None:
+        return entry
+
+    # num_rows=1 stores per-layer unit byte offsets; the kernel scales by num_rows.
+    metadata = build_mla_pack_metadata(
+        kv_data_ptrs,
+        1,
+        token_item_lens,
+        src_token_item_lens,
+        src_page_bytes=src_page_bytes,
+        src_in_page_offsets=src_in_page_offsets,
+    )
+    meta_gpu = torch.tensor(metadata, dtype=torch.int64, device=device)
+    max_item_len = max(int(item_len) for item_len in token_item_lens)
+    has_paged = (
+        page_size > 0
+        and src_page_bytes is not None
+        and any(int(pb) > 0 for pb in src_page_bytes)
+    )
+    static_i32_aligned = (
+        all((p & 3) == 0 for p in key[0])
+        and all((item_len & 3) == 0 for item_len in key[1])
+        and (key[2] is None or all((item_len & 3) == 0 for item_len in key[2]))
+        and (key[4] is None or all((pb & 3) == 0 for pb in key[4]))
+        and (key[5] is None or all((off & 3) == 0 for off in key[5]))
+    )
+    entry = (meta_gpu, max_item_len, has_paged, static_i32_aligned)
+    if len(cache) >= 32:
+        cache.clear()
+    cache[key] = entry
+    return entry
+
+
 def get_dcp_slot_event(pack_buffer: StagingBuffer, slot_index: int):
     """Return a reusable per-slot CUDA event on ``pack_buffer`` (or None off CUDA)."""
     if not pack_buffer.buffer.is_cuda:
@@ -139,33 +207,36 @@ def try_pack_dcp_src(
             row_cpu.copy_(torch.from_numpy(src_np))
             row_indices.copy_(row_cpu, non_blocking=True)
 
-            metadata = build_mla_pack_metadata(
-                kv_data_ptrs,
-                n,
-                token_item_lens,
-                src_token_item_lens,
-                src_page_bytes=src_page_bytes,
-                src_in_page_offsets=src_in_page_offsets,
+            meta_gpu, max_item_len, has_paged_cached, static_i32_aligned = (
+                _get_cached_static_pack_metadata(
+                    pack_buffer,
+                    kv_data_ptrs,
+                    token_item_lens,
+                    src_token_item_lens,
+                    page_size,
+                    src_page_bytes,
+                    src_in_page_offsets,
+                    pack.device,
+                )
             )
-            meta_cpu, meta_gpu = _get_cuda_i64_scratch(
-                pack_buffer,
-                "_dcp_meta_scratch",
-                len(metadata),
-                pack.device,
-                slot_index=slot_index,
+            use_i32 = (
+                static_i32_aligned
+                and pack.dtype == torch.uint8
+                and pack.is_contiguous()
+                and (pack.data_ptr() & 3) == 0
+                and (pack.numel() & 3) == 0
             )
-            meta_cpu.copy_(torch.tensor(metadata, dtype=torch.int64))
-            meta_gpu.copy_(meta_cpu, non_blocking=True)
-            extra_kwargs = (
-                {
-                    "page_size": page_size,
-                    "src_page_bytes": src_page_bytes,
-                    "src_in_page_offsets": src_in_page_offsets,
-                    "src_metadata": meta_gpu,
-                }
-                if has_paged
-                else {"src_metadata": meta_gpu}
-            )
+            extra_kwargs = {
+                "src_metadata": meta_gpu,
+                "scale_pack_offset": True,
+                "max_item_len": max_item_len,
+                "has_paged": has_paged_cached,
+                "use_i32": use_i32,
+            }
+            if has_paged_cached:
+                extra_kwargs["page_size"] = page_size
+                extra_kwargs["src_page_bytes"] = src_page_bytes
+                extra_kwargs["src_in_page_offsets"] = src_in_page_offsets
             copy_mla_rows_into_pack(
                 kv_data_ptrs,
                 row_indices,

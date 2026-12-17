@@ -323,6 +323,33 @@ def test_sp_collective_interleaved(local_tokens):
         torch.cuda.synchronize()
         torch.testing.assert_close(out_push, ref_push, rtol=0, atol=0)
         torch.testing.assert_close(out_pull, ref_pull, rtol=0, atol=0)
+
+    # Fused push RS + residual must match unfused push RS + BF16 residual add
+    # bit-for-bit on both rank-major and interleaved layouts (same BF16 rounding
+    # contract as the NVLS pull path).
+    rs_no_res = torch.empty(
+        local_tokens, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
+    )
+    rs_fused_rm = torch.empty_like(rs_no_res)
+    rs_fused_interleaved = torch.empty_like(rs_no_res)
+    sp_collective.reduce_scatter_res(
+        world_size, rs_rank_major_in, rs_no_res, None, tuning=_SP_TUNING
+    )
+    sp_collective.reduce_scatter_res(
+        world_size, rs_rank_major_in, rs_fused_rm, residual, tuning=_SP_TUNING
+    )
+    sp_collective.reduce_scatter_res(
+        world_size,
+        rs_seq_in,
+        rs_fused_interleaved,
+        residual,
+        tuning=_SP_TUNING,
+        interleaved=True,
+    )
+    torch.cuda.synchronize()
+    expected_fused = rs_no_res + residual
+    torch.testing.assert_close(rs_fused_rm, expected_fused, rtol=0, atol=0)
+    torch.testing.assert_close(rs_fused_interleaved, expected_fused, rtol=0, atol=0)
     assert h1 is not None and h2 is not None
 
 

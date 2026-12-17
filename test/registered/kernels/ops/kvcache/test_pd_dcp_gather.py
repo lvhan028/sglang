@@ -554,6 +554,39 @@ class TestPdDcpGather(CustomTestCase):
         empty_idx = torch.empty(0, dtype=torch.int64, device="cuda")
         copy_mla_rows_into_pack([src.data_ptr()], empty_idx, pack_i32, [576])
 
+    def test_try_pack_dcp_src_static_metadata_cache_across_varying_row_counts(self):
+        """Cached static GPU metadata with scale_pack_offset=True must produce
+        bit-exact packed output as row counts change across repeated calls."""
+        from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
+
+        kv0 = torch.randint(0, 256, (64, 576), dtype=torch.uint8, device="cuda")
+        kv1 = torch.randint(0, 256, (64, 576), dtype=torch.uint8, device="cuda")
+        kv2 = torch.randint(0, 256, (64, 68), dtype=torch.uint8, device="cuda")
+        ptrs = [kv0.data_ptr(), kv1.data_ptr(), kv2.data_ptr()]
+        lens = [576, 576, 68]
+        pack_buf = StagingBuffer(64 * sum(lens), "cuda:0", 0)
+
+        for rows_list in ([3], [0, 5, 11, 29], [1, 2, 7, 13, 19, 31, 47, 53, 61]):
+            src_np = np.array(rows_list, dtype=np.int64)
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buf,
+                kv_data_ptrs=ptrs,
+                src_token_indices=src_np,
+                token_item_lens=lens,
+                wait_producer=False,
+                sync=True,
+            )
+            self.assertIsNotNone(packed)
+            n = len(rows_list)
+            raw = pack_buf.buffer[: n * sum(lens)]
+            row_t = torch.tensor(rows_list, dtype=torch.long, device="cuda")
+            off = 0
+            for src_t, width in zip((kv0, kv1, kv2), lens):
+                got = raw[off : off + n * width].view(n, width)
+                torch.testing.assert_close(got, src_t[row_t], rtol=0, atol=0)
+                off += n * width
+        self.assertEqual(len(pack_buf._dcp_static_meta_cache), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

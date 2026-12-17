@@ -434,14 +434,19 @@ def cp_shard_model_inputs(
     complete_position_ids: Any,
     forward_batch,
     complete_input_ids: Optional[Any] = None,
+    *,
+    pre_sharded_hidden_states: bool = False,
 ):
     """Restore the shared batch so logits processing keeps full-batch metadata."""
     assert is_cp_active(forward_batch)
-    sharded_hidden_states = (
-        cp_shard_hidden_states(complete_hidden_states, forward_batch)
-        if complete_hidden_states is not None
-        else None
-    )
+    if pre_sharded_hidden_states:
+        sharded_hidden_states = complete_hidden_states
+    else:
+        sharded_hidden_states = (
+            cp_shard_hidden_states(complete_hidden_states, forward_batch)
+            if complete_hidden_states is not None
+            else None
+        )
     sharded_positions = cp_shard_position_ids(complete_position_ids, forward_batch)
     model_input_ids = (
         cp_shard_hidden_states(complete_input_ids, forward_batch)
@@ -459,10 +464,19 @@ def cp_shard_model_inputs(
     spec_info = getattr(forward_batch, "spec_info", None)
     spec_hidden_states = getattr(spec_info, "hidden_states", None)
     spec_hidden_states_backup = None
+    expected_complete_rows = (
+        complete_input_ids.shape[0]
+        if pre_sharded_hidden_states and complete_input_ids is not None
+        else (
+            complete_hidden_states.shape[0]
+            if complete_hidden_states is not None
+            else None
+        )
+    )
     if (
         spec_hidden_states is not None
-        and complete_hidden_states is not None
-        and spec_hidden_states.shape[0] == complete_hidden_states.shape[0]
+        and expected_complete_rows is not None
+        and spec_hidden_states.shape[0] == expected_complete_rows
     ):
         spec_hidden_states_backup = spec_hidden_states
         spec_info.hidden_states = cp_shard_hidden_states(

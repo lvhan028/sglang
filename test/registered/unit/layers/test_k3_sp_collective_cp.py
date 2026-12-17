@@ -554,6 +554,266 @@ class TestK3SpCollectiveCPMode(CustomTestCase):
         self.assertEqual(fused_calls, [((1, 16, 4, 128), 4, 16)])
         self.assertEqual(reorder_calls, [])
 
+    def test_gather_hidden_states_uses_sp_collective_with_copy_while_kv_stays_nccl(
+        self,
+    ):
+        """gather_hidden_states (main stream, e.g. DFlash aux capture) routes
+        through k3_sp_collective.cp_all_gather(..., interleaved=True, copy_output=True)
+        while gather_kv_cache (concurrent DSA side streams) stays on NCCL."""
+        strat = interleave.InterleaveCPStrategy(cp_size=4)
+        meta = interleave.InterleaveContextParallelMetadata(
+            per_rank_actual_token=[4, 4, 4, 4],
+            per_rank_logical_token=[4, 4, 4, 4],
+            total_seq_lens=16,
+            gather_index=None,
+        )
+        fb = SimpleNamespace(attn_cp_metadata=meta)
+        x = torch.randn((4, 7168), dtype=torch.bfloat16)
+        sentinel = torch.randn((16, 7168), dtype=torch.bfloat16)
+        mock_parallel = SimpleNamespace(attn_cp_rank=1, attn_cp_group=SimpleNamespace())
+
+        with (
+            patch(
+                "sglang.srt.layers.cp.base.get_parallel", return_value=mock_parallel
+            ),
+            patch.object(
+                k3_sp_collective, "cp_all_gather", return_value=sentinel
+            ) as mock_sp_ag,
+            patch.object(
+                interleave, "attn_cp_all_gather_into_tensor"
+            ) as mock_nccl_ag,
+        ):
+            out_h = strat.gather_hidden_states(x, fb)
+            self.assertIs(out_h, sentinel)
+            mock_sp_ag.assert_called_once()
+            self.assertTrue(mock_sp_ag.call_args.kwargs["interleaved"])
+            self.assertTrue(mock_sp_ag.call_args.kwargs["copy_output"])
+            mock_nccl_ag.assert_not_called()
+
+        with (
+            patch(
+                "sglang.srt.layers.cp.base.get_parallel", return_value=mock_parallel
+            ),
+            patch.object(
+                k3_sp_collective,
+                "cp_all_gather",
+                side_effect=AssertionError("side-stream KV gather must not use SP"),
+            ),
+            patch.object(interleave, "get_parallel", return_value=mock_parallel),
+            patch.object(interleave, "is_allocation_symmetric", return_value=False),
+            patch.object(
+                interleave, "attn_cp_all_gather_into_tensor"
+            ) as mock_nccl_ag,
+            patch.object(interleave, "_use_interleave_rows", return_value=False),
+        ):
+            out_kv = strat.gather_kv_cache(x, fb)
+            self.assertEqual(out_kv.shape, (16, 7168))
+            mock_nccl_ag.assert_called_once()
+
+    def test_cp_all_gather_direct_copy_output_avoids_symm_aliasing(self):
+        """copy_output=True clones direct multicast output so multiple gathered
+        aux tensors stay independent."""
+        group = SimpleNamespace(
+            world_size=4,
+            ranks=[0, 1, 2, 3],
+            cpu_group=SimpleNamespace(group_name="cp_tp_0"),
+        )
+        lease = SimpleNamespace(
+            has_multicast=True,
+            world_size=4,
+            request=SimpleNamespace(push_slot_bytes=4 * 1024 * 1024),
+            get_communicator=MagicMock(),
+        )
+        k3_sp_collective._STATE = k3_sp_collective._State(
+            group, lease, mode="attn_cp"
+        )
+        k3_sp_collective._INITIALIZED = True
+        symm_out = torch.zeros((16, 7168), dtype=torch.bfloat16)
+        x = torch.ones((4, 7168), dtype=torch.bfloat16)
+        dispatch = SimpleNamespace(strategy="direct", tuning=sp_collective.DEFAULT_TUNING)
+
+        with (
+            patch.object(sp_collective, "get_dispatch", return_value=dispatch),
+            patch.object(k3_sp_collective, "_fits_symm_buffer", return_value=True),
+            patch.object(k3_sp_collective, "_symm_buffer", return_value=symm_out),
+            patch.object(k3_ar_fusion, "get_mc_ptr", return_value=0x1000),
+            patch.object(
+                sp_collective, "all_gather_direct", return_value=symm_out
+            ),
+        ):
+            aliased = k3_sp_collective.cp_all_gather(
+                x, interleaved=True, copy_output=False
+            )
+            cloned = k3_sp_collective.cp_all_gather(
+                x, interleaved=True, copy_output=True
+            )
+            self.assertEqual(aliased.data_ptr(), symm_out.data_ptr())
+            self.assertNotEqual(cloned.data_ptr(), symm_out.data_ptr())
+
+    def test_cp_all_gather_packed_multi_width_aux_hidden_states(self):
+        """Packed multi-layer aux hidden states (width = k * 7168) gather
+        slice-by-slice over NVLS SP collective into a fresh non-aliased tensor."""
+        group = SimpleNamespace(
+            world_size=4,
+            ranks=[0, 1, 2, 3],
+            cpu_group=SimpleNamespace(group_name="cp_tp_0"),
+        )
+        lease = SimpleNamespace(
+            has_multicast=True,
+            world_size=4,
+            request=SimpleNamespace(push_slot_bytes=4 * 1024 * 1024),
+            get_communicator=MagicMock(),
+        )
+        k3_sp_collective._STATE = k3_sp_collective._State(
+            group, lease, mode="attn_cp"
+        )
+        k3_sp_collective._INITIALIZED = True
+        symm_out = torch.zeros((16, 7168), dtype=torch.bfloat16)
+        packed = torch.randn((4, 5 * 7168), dtype=torch.bfloat16)
+        seen_slices = []
+
+        def fake_ag_with_state(state, t, *, interleaved=False, copy_output=False):
+            self.assertTrue(interleaved)
+            self.assertFalse(copy_output)
+            self.assertEqual(t.shape, (4, 7168))
+            self.assertTrue(t.is_contiguous())
+            seen_slices.append(t.clone())
+            symm_out.copy_(t.repeat_interleave(4, dim=0))
+            return symm_out
+
+        with patch.object(
+            k3_sp_collective,
+            "_all_gather_with_state",
+            side_effect=fake_ag_with_state,
+        ):
+            out = k3_sp_collective.cp_all_gather(
+                packed, interleaved=True, copy_output=True
+            )
+
+        self.assertIsNotNone(out)
+        self.assertEqual(len(seen_slices), 5)
+        self.assertEqual(out.shape, (16, 5 * 7168))
+        self.assertNotEqual(out.data_ptr(), symm_out.data_ptr())
+        for i in range(5):
+            s = i * 7168
+            e = s + 7168
+            self.assertTrue(
+                torch.equal(out[:, s:e], packed[:, s:e].repeat_interleave(4, dim=0))
+            )
+
+    def test_embed_cp_sharded_matches_all_reduce_and_interleave_shard(self):
+        """_embed_cp_sharded reduces local vocab shards via interleaved RS and
+        zero-pads trailing slots on non-divisible token counts."""
+        from sglang.srt.layers.cp.utils import cp_shard_model_inputs
+        from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+        from sglang.srt.models import kimi_k3
+
+        vocab = torch.randn((32, 7168), dtype=torch.bfloat16)
+        # Ensure token 0 has a non-zero embedding so unzeroed padding rows fail loudly.
+        vocab[0].fill_(7.0)
+        input_ids = torch.tensor([1, 5, 9, 13, 17, 21, 25, 29, 3, 7], dtype=torch.long)
+        # 10 tokens over cp=4 after pad_logical_token_to_physical:
+        # per_rank_logical_token=[3, 3, 2, 2], per_rank_actual_token=[4, 4, 4, 4].
+        meta = interleave.InterleaveContextParallelMetadata(
+            per_rank_actual_token=[4, 4, 4, 4],
+            per_rank_logical_token=[3, 3, 2, 2],
+            max_rank_len=[4, 4, 4, 4],
+            total_seq_lens=10,
+            gather_index=None,
+        )
+        fb = SimpleNamespace(attn_cp_metadata=meta)
+
+        for cp_rank in range(4):
+            embed = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
+            embed.tp_size = 4
+            embed.use_attn_tp_group = False
+            embed.output_dtype = torch.bfloat16
+            embed.embedding_dim = 7168
+            embed.num_embeddings = 32
+            embed.weight = vocab
+            embed.embed_local_shard = lambda toks: vocab[toks]
+
+            parallel = SimpleNamespace(
+                tp_size=4,
+                attn_cp_size=4,
+                attn_cp_rank=cp_rank,
+                tp_group=SimpleNamespace(ranks=[0, 1, 2, 3]),
+                attn_cp_group=SimpleNamespace(ranks=[0, 1, 2, 3]),
+            )
+
+            def fake_cp_rs(tensor, residual=None, interleaved=False):
+                self.assertIsNone(residual)
+                self.assertTrue(interleaved)
+                return tensor[cp_rank::4].clone()
+
+            with (
+                patch.object(kimi_k3, "is_interleave_extend", return_value=True),
+                patch.object(kimi_k3, "get_parallel", return_value=parallel),
+                patch.object(k3_sp_collective, "cp_enabled", return_value=True),
+                patch.object(
+                    k3_sp_collective, "can_cp_reduce_scatter", return_value=True
+                ),
+                patch.object(
+                    k3_sp_collective, "requires_symmetric_rs", return_value=False
+                ),
+                patch.object(
+                    k3_sp_collective, "cp_reduce_scatter", side_effect=fake_cp_rs
+                ),
+            ):
+                got = kimi_k3._embed_cp_sharded(embed, input_ids, fb)
+
+            self.assertIsNotNone(got)
+            self.assertEqual(got.shape, (4, 7168))
+            expected_actual = vocab[input_ids[cp_rank::4]]
+            local_n = meta.per_rank_logical_token[cp_rank]
+            self.assertTrue(torch.equal(got[:local_n], expected_actual))
+            self.assertTrue(torch.equal(got[local_n:], torch.zeros_like(got[local_n:])))
+
+        # Unpadded unequal shards (per_rank_logical_token=None) must fall back cleanly.
+        meta_unpadded = interleave.InterleaveContextParallelMetadata(
+            per_rank_actual_token=[3, 3, 2, 2],
+            per_rank_logical_token=None,
+            total_seq_lens=10,
+            gather_index=None,
+        )
+        fb_unpadded = SimpleNamespace(attn_cp_metadata=meta_unpadded)
+        with (
+            patch.object(kimi_k3, "is_interleave_extend", return_value=True),
+            patch.object(kimi_k3, "get_parallel", return_value=parallel),
+            patch.object(k3_sp_collective, "cp_enabled", return_value=True),
+        ):
+            self.assertIsNone(kimi_k3._embed_cp_sharded(embed, input_ids, fb_unpadded))
+
+        # cp_shard_model_inputs(..., pre_sharded_hidden_states=True) must pass
+        # pre-sharded embeds through without re-sharding them.
+        pre_sharded = torch.randn((4, 7168), dtype=torch.bfloat16)
+        pos = torch.arange(10, dtype=torch.long)
+        with (
+            patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=True),
+            patch(
+                "sglang.srt.layers.cp.utils.cp_shard_position_ids",
+                return_value=pos[:4],
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.cp_shard_hidden_states",
+                side_effect=lambda t, _fb: t[:4],
+            ) as mock_shard,
+            patch(
+                "sglang.srt.layers.cp.utils.cp_interleave_input_ids",
+                return_value=input_ids,
+            ),
+        ):
+            with cp_shard_model_inputs(
+                pre_sharded,
+                pos,
+                fb,
+                input_ids,
+                pre_sharded_hidden_states=True,
+            ) as (sharded_h, _, _):
+                self.assertIs(sharded_h, pre_sharded)
+            # Called once for input_ids only, NOT for pre_sharded hidden states.
+            self.assertEqual(mock_shard.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

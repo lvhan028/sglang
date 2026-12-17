@@ -1,4 +1,4 @@
-"""Page-granular host-to-device copies for HiCache's ``direct`` io backend."""
+"""Page-granular host<->device copies for HiCache's ``direct`` io backend."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 import torch
 
@@ -17,8 +17,19 @@ logger = logging.getLogger(__name__)
 
 # One strided copy moves up to 2048 pages (128k tokens, 75 MB of one layer's latent KV).
 MAX_PAGES_PER_COPY = 2048
-# The batch copy API spends about 1 us of CPU per page, a strided copy about 10 us.
+# Legacy default threshold kept for compatibility with callers/tests.
 MIN_PAGES_PER_COPY = 16
+# Copy-engine crossover points (PCIe Gen5 / CUDA 13):
+# Large pages (> 8 KB, e.g. 36 KB MLA) saturate 1D cudaMemcpyBatchAsync at
+# ~43 GB/s H2D and ~51 GB/s D2H, so 3D/2D strided ops beat per-op setup cost
+# starting at 24 (H2D) / 56 (D2H) consecutive pages (up to 55-56 GB/s).
+# Small pages (<= 8 KB, e.g. 4.35 KB FP4 DSA indexer) are descriptor-rate bound
+# under 1D batch (~4.9-5.6 GB/s) and benefit from 3D/2D merging at 8 (H2D) / 10 (D2H).
+SMALL_PAGE_BYTES_THRESHOLD = 8192
+MIN_PAGES_PER_COPY_LARGE_H2D = 24
+MIN_PAGES_PER_COPY_LARGE_D2H = 56
+MIN_PAGES_PER_COPY_SMALL_H2D = 8
+MIN_PAGES_PER_COPY_SMALL_D2H = 10
 _HOST_TO_DEVICE = 1
 
 _MEMCPY_2D_UNSET = object()
@@ -40,7 +51,7 @@ _active_merge_tracker: ContextVar[Optional[_MergeCopyTracker]] = ContextVar(
 
 @contextmanager
 def track_merged_page_copies():
-    """Track whether any layer inside this scope submitted a merged 2D copy."""
+    """Track whether any layer inside this scope submitted a merged 2D/3D copy."""
     tracker = _MergeCopyTracker()
     token = _active_merge_tracker.set(tracker)
     try:
@@ -51,8 +62,18 @@ def track_merged_page_copies():
 
 @cache
 def merge_page_copies() -> bool:
-    """Whether host-to-device page copies are merged (SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES)."""
+    """Whether host<->device page copies are merged (SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES)."""
     return envs.SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES.get()
+
+
+def min_pages_for_merge(page_bytes: int, *, is_d2h: bool = False) -> int:
+    """Minimum consecutive pages required to merge into a 2D/3D strided copy."""
+    override = envs.SGLANG_OPT_HICACHE_MERGE_MIN_PAGES.get()
+    if override is not None:
+        return max(1, int(override))
+    if page_bytes <= SMALL_PAGE_BYTES_THRESHOLD:
+        return MIN_PAGES_PER_COPY_SMALL_D2H if is_d2h else MIN_PAGES_PER_COPY_SMALL_H2D
+    return MIN_PAGES_PER_COPY_LARGE_D2H if is_d2h else MIN_PAGES_PER_COPY_LARGE_H2D
 
 
 def _reset_memcpy_2d_cache() -> None:
@@ -118,6 +139,36 @@ def _memcpy_2d_async():
         return None
 
 
+def _try_jit_copy_pages_direct(
+    host_tensor: torch.Tensor,
+    dev_tensors: Sequence[torch.Tensor],
+    host_indices: torch.Tensor,
+    dev_indices: torch.Tensor,
+    *,
+    start_layer_id: int,
+    page_size: int,
+    min_pages: int,
+    is_d2h: bool,
+) -> Optional[int]:
+    try:
+        from sglang.kernels.ops.kvcache.direct_batch_copy import (
+            copy_pages_direct_batch,
+        )
+    except Exception:
+        return None
+    return copy_pages_direct_batch(
+        host_tensor=host_tensor,
+        dev_tensors=dev_tensors,
+        host_indices=host_indices,
+        dev_indices=dev_indices,
+        start_layer_id=start_layer_id,
+        page_size=page_size,
+        min_pages_for_3d=min_pages,
+        max_pages_per_op=MAX_PAGES_PER_COPY,
+        is_d2h=is_d2h,
+    )
+
+
 def copy_pages_direct(
     src: torch.Tensor,
     dst: torch.Tensor,
@@ -134,15 +185,91 @@ def copy_pages_direct(
     """
     merge = (
         merge_page_copies()
+        and isinstance(src, torch.Tensor)
+        and isinstance(dst, torch.Tensor)
+        and isinstance(src_indices, torch.Tensor)
+        and isinstance(dst_indices, torch.Tensor)
         and src_indices.numel()
         and not (src_indices.is_cuda or dst_indices.is_cuda)
     )
     if merge:
+        if _memcpy_2d_async() is None:
+            _copy_pages(
+                src, dst, src_indices, dst_indices, layer_id, page_size, copy_pages
+            )
+            return
+        page_bytes = page_size * dst.stride(0) * dst.element_size()
+        merged_ops = _try_jit_copy_pages_direct(
+            host_tensor=src,
+            dev_tensors=(dst,),
+            host_indices=src_indices,
+            dev_indices=dst_indices,
+            start_layer_id=layer_id,
+            page_size=page_size,
+            min_pages=min_pages_for_merge(page_bytes, is_d2h=False),
+            is_d2h=False,
+        )
+        if merged_ops is not None:
+            if merged_ops > 0:
+                tracker = _active_merge_tracker.get()
+                if tracker is not None:
+                    tracker.merged = True
+            return
         _copy_merged_pages(
             src, dst, src_indices, dst_indices, layer_id, page_size, copy_pages
         )
     else:
         _copy_pages(src, dst, src_indices, dst_indices, layer_id, page_size, copy_pages)
+
+
+def copy_pages_direct_all_layer(
+    host_tensor: torch.Tensor,
+    dev_tensors: Sequence[torch.Tensor],
+    host_indices: torch.Tensor,
+    dev_indices: torch.Tensor,
+    *,
+    page_size: int,
+    is_d2h: bool,
+    fallback: Callable[[], None],
+    start_layer_id: int = 0,
+) -> None:
+    """Copy pages across all ``dev_tensors`` layers between ``host_tensor`` and device.
+
+    When ``SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES`` is enabled and indices live on CPU,
+    uses the 0-SM C++ ``cudaMemcpy3DBatchAsync`` + ``cudaMemcpyBatchAsync`` hybrid with
+    size-aware run merging; otherwise invokes ``fallback()``.
+    """
+    if (
+        merge_page_copies()
+        and dev_tensors
+        and isinstance(host_tensor, torch.Tensor)
+        and isinstance(dev_tensors[0], torch.Tensor)
+        and isinstance(host_indices, torch.Tensor)
+        and isinstance(dev_indices, torch.Tensor)
+        and host_indices.numel()
+        and not (host_indices.is_cuda or dev_indices.is_cuda)
+        and _memcpy_2d_async() is not None
+    ):
+        page_bytes = (
+            page_size * dev_tensors[0].stride(0) * dev_tensors[0].element_size()
+        )
+        merged_ops = _try_jit_copy_pages_direct(
+            host_tensor=host_tensor,
+            dev_tensors=dev_tensors,
+            host_indices=host_indices,
+            dev_indices=dev_indices,
+            start_layer_id=start_layer_id,
+            page_size=page_size,
+            min_pages=min_pages_for_merge(page_bytes, is_d2h=is_d2h),
+            is_d2h=is_d2h,
+        )
+        if merged_ops is not None:
+            if not is_d2h and merged_ops > 0:
+                tracker = _active_merge_tracker.get()
+                if tracker is not None:
+                    tracker.merged = True
+            return
+    fallback()
 
 
 def _copy_pages(
@@ -185,9 +312,10 @@ def _copy_merged_pages(
     src_page, src_layer = (stride * element_size for stride in src.stride()[:2])
     dst_row = dst.stride(0) * element_size
     dst_page = page_size * dst_row
+    min_pages = min_pages_for_merge(dst_page, is_d2h=False)
     did_merge = False
     for start, length in zip(run_starts.tolist(), run_lengths.tolist()):
-        if length < MIN_PAGES_PER_COPY:
+        if length < min_pages:
             continue
         merged[start : start + length] = True
         for offset in range(0, length, MAX_PAGES_PER_COPY):

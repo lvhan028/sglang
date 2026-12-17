@@ -20,6 +20,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
 )
+from sglang.srt.mem_cache.pool_host.direct_pages import (
+    copy_pages_direct_all_layer,
+    merge_page_copies,
+)
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -669,12 +673,20 @@ class MambaPoolHost(HostKVCache):
             )
         elif io_backend == "direct":
             src_ptrs = [src_layers[i] for i in range(num_layers)]
-            transfer_kv_all_layer_direct_lf_pf(
-                src_ptrs=src_ptrs,
-                dst_ptrs=[dst],
-                src_indices=src_indices,
-                dst_indices=dst_indices,
+            copy_pages_direct_all_layer(
+                host_tensor=dst,
+                dev_tensors=src_ptrs,
+                host_indices=dst_indices,
+                dev_indices=src_indices,
                 page_size=1,
+                is_d2h=True,
+                fallback=lambda: transfer_kv_all_layer_direct_lf_pf(
+                    src_ptrs=src_ptrs,
+                    dst_ptrs=[dst],
+                    src_indices=src_indices,
+                    dst_indices=dst_indices,
+                    page_size=1,
+                ),
             )
         elif io_backend == "kernel_ascend":
             if not isinstance(src_layers, torch.Tensor):
@@ -721,6 +733,44 @@ class MambaPoolHost(HostKVCache):
                 dst.index_copy_(0, host_indices, values)
         else:
             raise ValueError(f"Unsupported io_backend: {io_backend}")
+
+    def _get_direct_all_layer_plan(self, temporal_layers, conv_layers):
+        """Cache per-layer views and contiguity check for 0-SM direct batch copies."""
+        n_conv = len(self.conv_state_shapes)
+        cache_key = (
+            id(temporal_layers),
+            tuple(id(conv_layers[c]) for c in range(n_conv)),
+            self.num_mamba_layers,
+            self.temporal_state_elem_size,
+        )
+        cached = getattr(self, "_direct_all_layer_plan_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2], cached[3]
+
+        temporal_views = (
+            tuple(temporal_layers[i] for i in range(self.num_mamba_layers))
+            if self.temporal_state_elem_size > 0
+            else ()
+        )
+        conv_views = tuple(
+            tuple(conv_layers[c][i] for i in range(self.num_mamba_layers))
+            for c in range(n_conv)
+        )
+        can_batch = (
+            all(not self._slots_are_strided(t) for t in temporal_views)
+            and all(
+                not self._slots_are_strided(t)
+                for conv_group in conv_views
+                for t in conv_group
+            )
+        )
+        self._direct_all_layer_plan_cache = (
+            cache_key,
+            can_batch,
+            temporal_views,
+            conv_views,
+        )
+        return can_batch, temporal_views, conv_views
 
     def load_to_device_per_layer(
         self,
@@ -775,6 +825,87 @@ class MambaPoolHost(HostKVCache):
                         device_indices=device_indices,
                         host_indices=host_indices,
                         direction=TransferDirection.H2D,
+                    )
+        elif (
+            io_backend == "direct"
+            and self.layout == "page_first_direct"
+            and merge_page_copies()
+            and not (host_indices.is_cuda or device_indices.is_cuda)
+        ):
+            can_batch, temporal_views, conv_views = self._get_direct_all_layer_plan(
+                temporal_layers, conv_layers
+            )
+            if can_batch:
+                # Batch all Mamba layers into one 0-SM direct copy on layer 0 so the
+                # Copy Engine pipelines all layers together (and every layer_id >= 0
+                # completion event waits strictly after all layers finish).
+                if layer_id == 0:
+                    if self.temporal_state_elem_size > 0:
+
+                        def _fallback_temporal():
+                            for i, dst_layer in enumerate(temporal_views):
+                                self._copy_tensor_pf_lf(
+                                    src=self.temporal_buffer,
+                                    dst=dst_layer,
+                                    src_indices=host_indices,
+                                    dst_indices=device_indices,
+                                    layer_id=i,
+                                    num_layers=self.num_mamba_layers,
+                                    io_backend=io_backend,
+                                )
+
+                        copy_pages_direct_all_layer(
+                            host_tensor=self.temporal_buffer,
+                            dev_tensors=temporal_views,
+                            host_indices=host_indices,
+                            dev_indices=device_indices,
+                            page_size=1,
+                            is_d2h=False,
+                            fallback=_fallback_temporal,
+                        )
+                    for conv_idx, dst_conv_layers in enumerate(conv_views):
+
+                        def _fallback_conv(c_idx=conv_idx, d_layers=dst_conv_layers):
+                            for i, dst_layer in enumerate(d_layers):
+                                self._copy_tensor_pf_lf(
+                                    src=self.conv_buffer[c_idx],
+                                    dst=dst_layer,
+                                    src_indices=host_indices,
+                                    dst_indices=device_indices,
+                                    layer_id=i,
+                                    num_layers=self.num_mamba_layers,
+                                    io_backend=io_backend,
+                                )
+
+                        copy_pages_direct_all_layer(
+                            host_tensor=self.conv_buffer[conv_idx],
+                            dev_tensors=dst_conv_layers,
+                            host_indices=host_indices,
+                            dev_indices=device_indices,
+                            page_size=1,
+                            is_d2h=False,
+                            fallback=_fallback_conv,
+                        )
+            else:
+                if self.temporal_state_elem_size > 0:
+                    self._copy_tensor_pf_lf(
+                        src=self.temporal_buffer,
+                        dst=temporal_layers[layer_id],
+                        src_indices=host_indices,
+                        dst_indices=device_indices,
+                        layer_id=layer_id,
+                        num_layers=self.num_mamba_layers,
+                        io_backend=io_backend,
+                    )
+                for conv_idx in range(len(self.conv_state_shapes)):
+                    self._copy_tensor_pf_lf(
+                        src=self.conv_buffer[conv_idx],
+                        dst=conv_layers[conv_idx][layer_id],
+                        src_indices=host_indices,
+                        dst_indices=device_indices,
+                        layer_id=layer_id,
+                        num_layers=self.num_mamba_layers,
+                        io_backend=io_backend,
                     )
         else:
             # no ssm state on conv-only models: nothing to transfer

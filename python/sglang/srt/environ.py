@@ -972,6 +972,10 @@ class Envs:
     # Host-to-device page copies: pages consecutive on both sides go as one strided copy,
     # and the forward then waits for the whole load before it starts.
     SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES = EnvBool(False)
+    # Minimum consecutive pages to merge into a 2D/3D strided copy when
+    # SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES=1. Unset (None) uses size-aware defaults
+    # (24 H2D / 56 D2H for >8 KB pages, 8 H2D / 10 D2H for <=8 KB pages).
+    SGLANG_OPT_HICACHE_MERGE_MIN_PAGES = EnvInt(None)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)

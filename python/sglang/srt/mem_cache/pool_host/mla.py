@@ -39,7 +39,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     make_kernel_ptr_table,
 )
-from sglang.srt.mem_cache.pool_host.direct_pages import copy_pages_direct
+from sglang.srt.mem_cache.pool_host.direct_pages import (
+    copy_pages_direct,
+    copy_pages_direct_all_layer,
+)
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_host_memory
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -1135,12 +1138,20 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 )
             elif self.layout == "page_first_direct":
                 self._require_packed_device_rows("transfer_kv_all_layer_direct_lf_pf")
-                transfer_kv_all_layer_direct_lf_pf(
-                    src_ptrs=device_kv_buffers,
-                    dst_ptrs=[self.kv_buffer],
-                    src_indices=device_indices,
-                    dst_indices=host_indices,
+                copy_pages_direct_all_layer(
+                    host_tensor=self.kv_buffer,
+                    dev_tensors=device_kv_buffers,
+                    host_indices=host_indices,
+                    dev_indices=device_indices,
                     page_size=self.page_size,
+                    is_d2h=True,
+                    fallback=lambda: transfer_kv_all_layer_direct_lf_pf(
+                        src_ptrs=device_kv_buffers,
+                        dst_ptrs=[self.kv_buffer],
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        page_size=self.page_size,
+                    ),
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

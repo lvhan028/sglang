@@ -147,69 +147,72 @@ class TestCopyMergedPages(CustomTestCase):
         contig_idx = (contig_pages[:, None] * tokens_per_page + tokens).flatten()
 
         direct_pages.merge_page_copies.cache_clear()
-        with (
-            envs.SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES.override(True),
-            torch.cuda.stream(torch.cuda.Stream()),
-        ):
-            with direct_pages.track_merged_page_copies() as frag_tracker:
-                direct_pages.copy_pages_direct(
-                    src,
-                    dst,
-                    frag_idx,
-                    frag_idx,
-                    layer_id=0,
-                    page_size=tokens_per_page,
-                    copy_pages=transfer_kv_per_layer_direct_pf_lf,
-                )
-            self.assertFalse(frag_tracker.merged)
+        try:
+            with (
+                envs.SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES.override(True),
+                torch.cuda.stream(torch.cuda.Stream()),
+            ):
+                with direct_pages.track_merged_page_copies() as frag_tracker:
+                    direct_pages.copy_pages_direct(
+                        src,
+                        dst,
+                        frag_idx,
+                        frag_idx,
+                        layer_id=0,
+                        page_size=tokens_per_page,
+                        copy_pages=transfer_kv_per_layer_direct_pf_lf,
+                    )
+                self.assertFalse(frag_tracker.merged)
 
-            # Mixed: layer 0 merges, layer 1 is fragmented -> tracker stays True.
-            with direct_pages.track_merged_page_copies() as mixed_tracker:
-                direct_pages.copy_pages_direct(
-                    src,
-                    dst,
-                    contig_idx,
-                    contig_idx,
-                    layer_id=0,
-                    page_size=tokens_per_page,
-                    copy_pages=transfer_kv_per_layer_direct_pf_lf,
-                )
-                direct_pages.copy_pages_direct(
-                    src,
-                    dst,
-                    frag_idx,
-                    frag_idx,
-                    layer_id=1,
-                    page_size=tokens_per_page,
-                    copy_pages=transfer_kv_per_layer_direct_pf_lf,
-                )
-            self.assertTrue(mixed_tracker.merged)
+                # Mixed: layer 0 merges, layer 1 is fragmented -> tracker stays True.
+                with direct_pages.track_merged_page_copies() as mixed_tracker:
+                    direct_pages.copy_pages_direct(
+                        src,
+                        dst,
+                        contig_idx,
+                        contig_idx,
+                        layer_id=0,
+                        page_size=tokens_per_page,
+                        copy_pages=transfer_kv_per_layer_direct_pf_lf,
+                    )
+                    direct_pages.copy_pages_direct(
+                        src,
+                        dst,
+                        frag_idx,
+                        frag_idx,
+                        layer_id=1,
+                        page_size=tokens_per_page,
+                        copy_pages=transfer_kv_per_layer_direct_pf_lf,
+                    )
+                self.assertTrue(mixed_tracker.merged)
 
-            # Missing symbol: caches negative lookup after CUDA init and keeps
-            # tracker False without crashing.
-            direct_pages._reset_memcpy_2d_cache()
-            try:
-                with patch.object(
-                    direct_pages,
-                    "_load_memcpy_2d_async",
-                    side_effect=AttributeError("no cudaMemcpy2DAsync"),
-                ) as loader:
-                    with direct_pages.track_merged_page_copies() as miss_tracker:
-                        for lid in (0, 1):
-                            direct_pages.copy_pages_direct(
-                                src,
-                                dst,
-                                contig_idx,
-                                contig_idx,
-                                layer_id=lid,
-                                page_size=tokens_per_page,
-                                copy_pages=transfer_kv_per_layer_direct_pf_lf,
-                            )
-                self.assertFalse(miss_tracker.merged)
-                # Cached negatively after first initialized-CUDA lookup.
-                self.assertEqual(loader.call_count, 1)
-            finally:
+                # Missing symbol: caches negative lookup after CUDA init and keeps
+                # tracker False without crashing.
                 direct_pages._reset_memcpy_2d_cache()
+                try:
+                    with patch.object(
+                        direct_pages,
+                        "_load_memcpy_2d_async",
+                        side_effect=AttributeError("no cudaMemcpy2DAsync"),
+                    ) as loader:
+                        with direct_pages.track_merged_page_copies() as miss_tracker:
+                            for lid in (0, 1):
+                                direct_pages.copy_pages_direct(
+                                    src,
+                                    dst,
+                                    contig_idx,
+                                    contig_idx,
+                                    layer_id=lid,
+                                    page_size=tokens_per_page,
+                                    copy_pages=transfer_kv_per_layer_direct_pf_lf,
+                                )
+                    self.assertFalse(miss_tracker.merged)
+                    # Cached negatively after first initialized-CUDA lookup.
+                    self.assertEqual(loader.call_count, 1)
+                finally:
+                    direct_pages._reset_memcpy_2d_cache()
+        finally:
+            direct_pages.merge_page_copies.cache_clear()
         torch.cuda.synchronize()
 
     def test_forward_stream_waits_only_when_slot_actually_merged_and_resets_across_ring(
@@ -254,6 +257,144 @@ class TestCopyMergedPages(CustomTestCase):
         ext_worker = SimpleNamespace(hicache_layer_transfer_counter=ext_counter)
         TpModelWorker.set_hicache_consumer(ext_worker, 0)
         ext_counter.set_consumer.assert_called_once_with(0)
+
+    def test_size_aware_min_pages_threshold_and_env_override(self):
+        with envs.SGLANG_OPT_HICACHE_MERGE_MIN_PAGES.override(None):
+            self.assertEqual(direct_pages.min_pages_for_merge(36864, is_d2h=False), 24)
+            self.assertEqual(direct_pages.min_pages_for_merge(36864, is_d2h=True), 56)
+            self.assertEqual(direct_pages.min_pages_for_merge(4352, is_d2h=False), 8)
+            self.assertEqual(direct_pages.min_pages_for_merge(4352, is_d2h=True), 10)
+            self.assertEqual(direct_pages.min_pages_for_merge(8192, is_d2h=False), 8)
+            self.assertEqual(direct_pages.min_pages_for_merge(8192, is_d2h=True), 10)
+        with envs.SGLANG_OPT_HICACHE_MERGE_MIN_PAGES.override(4):
+            self.assertEqual(direct_pages.min_pages_for_merge(36864, is_d2h=False), 4)
+            self.assertEqual(direct_pages.min_pages_for_merge(4352, is_d2h=True), 4)
+
+    def test_jit_direct_batch_copy_h2d_and_d2h_all_layer_bit_exact(self):
+        """0-SM C++ cudaMemcpy3DBatchAsync + cudaMemcpyBatchAsync hybrid matches
+        sgl-kernel direct transfer bit-for-bit on both H2D and D2H across MLA
+        (36 KB, page_size=64, shifted) and FP4 Indexer (4.35 KB, page_size=1) shapes."""
+        from sgl_kernel.kvcacheio import transfer_kv_all_layer_direct_lf_pf
+
+        from sglang.kernels.ops.kvcache.direct_batch_copy import (
+            copy_pages_direct_batch,
+        )
+
+        gen = torch.Generator().manual_seed(42)
+        host_pages = torch.cat(
+            [
+                torch.arange(10, 74),  # run=64 (>=20 and >=8)
+                torch.arange(100, 112),  # run=12 (>=8, >=10, <20 -> tests size-aware split)
+                torch.arange(200, 203),  # run=3 (short)
+                torch.tensor([300, 299, 298]),  # reversed (short)
+                torch.tensor([400, 401, 410, 411]),  # pairs (short)
+                torch.arange(500, 521),  # run=21 (>=20)
+            ]
+        )
+        dev_pages = torch.cat(
+            [
+                torch.arange(5, 69),
+                torch.arange(90, 102),
+                torch.arange(150, 153),
+                torch.tensor([250, 249, 248]),
+                torch.tensor([310, 320, 330, 331]),
+                torch.arange(400, 421),
+            ]
+        )
+
+        cases = [
+            # (layers, page_size, row_bytes, dst_shift, idx_dtype)
+            (3, 64, 576, 17, torch.int64),  # K3.1 FP8 MLA
+            (3, 1, 4352, 0, torch.int64),  # K3.1 FP4 DSA Indexer
+            (3, 1, 4352, 0, torch.int32),  # int32 indices
+        ]
+        for layers, page_size, row_bytes, dst_shift, idx_dtype in cases:
+            with self.subTest(
+                layers=layers, page_size=page_size, row_bytes=row_bytes, dtype=idx_dtype
+            ):
+                host_src = torch.randint(
+                    0,
+                    256,
+                    (600, layers, page_size, row_bytes),
+                    dtype=torch.uint8,
+                    generator=gen,
+                ).pin_memory()
+                dev_rows = 500 * page_size + dst_shift
+                dev_ref = [
+                    torch.zeros((dev_rows, row_bytes), dtype=torch.uint8, device="cuda")
+                    for _ in range(layers)
+                ]
+                dev_actual = [torch.zeros_like(t) for t in dev_ref]
+
+                tokens = torch.arange(page_size)
+                h_idx = (host_pages[:, None] * page_size + tokens).flatten().to(idx_dtype)
+                d_idx = (
+                    (dev_pages[:, None] * page_size + dst_shift + tokens)
+                    .flatten()
+                    .to(idx_dtype)
+                )
+                page_bytes = page_size * row_bytes
+
+                stream = torch.cuda.Stream()
+                with torch.cuda.stream(stream):
+                    # H2D reference vs C++ JIT all-layer
+                    for lid in range(layers):
+                        transfer_kv_per_layer_direct_pf_lf(
+                            src_ptrs=[host_src],
+                            dst_ptrs=[dev_ref[lid]],
+                            src_indices=h_idx.to(torch.int64),
+                            dst_indices=d_idx.to(torch.int64),
+                            layer_id=lid,
+                            page_size=page_size,
+                        )
+                    merged_h2d = copy_pages_direct_batch(
+                        host_tensor=host_src,
+                        dev_tensors=dev_actual,
+                        host_indices=h_idx,
+                        dev_indices=d_idx,
+                        start_layer_id=0,
+                        page_size=page_size,
+                        min_pages_for_3d=direct_pages.min_pages_for_merge(
+                            page_bytes, is_d2h=False
+                        ),
+                        max_pages_per_op=32,  # also exercises chunk splitting of run=64
+                        is_d2h=False,
+                    )
+                stream.synchronize()
+                self.assertIsNotNone(merged_h2d)
+                self.assertGreater(merged_h2d, 0)
+                for lid in range(layers):
+                    self.assertTrue(torch.equal(dev_actual[lid], dev_ref[lid]))
+
+                # D2H reference vs C++ JIT all-layer via copy_pages_direct_all_layer
+                host_ref = torch.zeros_like(host_src).pin_memory()
+                host_actual = torch.zeros_like(host_src).pin_memory()
+                direct_pages.merge_page_copies.cache_clear()
+                try:
+                    with (
+                        envs.SGLANG_OPT_HICACHE_MERGE_PAGE_COPIES.override(True),
+                        torch.cuda.stream(stream),
+                    ):
+                        transfer_kv_all_layer_direct_lf_pf(
+                            src_ptrs=dev_ref,
+                            dst_ptrs=[host_ref],
+                            src_indices=d_idx.to(torch.int64),
+                            dst_indices=h_idx.to(torch.int64),
+                            page_size=page_size,
+                        )
+                        direct_pages.copy_pages_direct_all_layer(
+                            host_tensor=host_actual,
+                            dev_tensors=dev_ref,
+                            host_indices=h_idx,
+                            dev_indices=d_idx,
+                            page_size=page_size,
+                            is_d2h=True,
+                            fallback=lambda: self.fail("should not fall back on CUDA"),
+                        )
+                finally:
+                    direct_pages.merge_page_copies.cache_clear()
+                stream.synchronize()
+                self.assertTrue(torch.equal(host_actual, host_ref))
 
 
 if __name__ == "__main__":
